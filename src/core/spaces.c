@@ -245,6 +245,14 @@ static double sp_window_score(const SpacesNgramTable *tbl, const int ctx[], int 
     return tbl->data8 ? (double) tbl->lut[tbl->data8[idx]] : (double) tbl->data[idx];
 }
 
+int spaces_table_order(const SpacesNgramTable *tbl) {
+    return tbl ? tbl->order : 0;
+}
+
+double spaces_window_logp_idx(const SpacesNgramTable *tbl, long long idx) {
+    return tbl->data8 ? (double) tbl->lut[tbl->data8[idx]] : (double) tbl->data[idx];
+}
+
 // Exact Viterbi segmentation of a single pure-letter run (run_len >= 0 alphabet-index
 // symbols already validated as plain A..Z). Reachable contexts per position are bounded by
 // 2^(order-1) (each of the last order-1 letter boundaries either got a space or didn't --

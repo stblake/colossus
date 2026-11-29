@@ -226,6 +226,10 @@ int parse_cipher_type(const char *arg) {
     // Chaocipher (two sliding alphabets permuted after each enciphered letter).
     if (str_eq(arg, "chaocipher") || str_eq(arg, "chao")) return CHAOCIPHER;
 
+    // Pair-merge / two-stream unit transposition (the "jarl" grid cipher).
+    if (str_eq(arg, "pairmerge") || str_eq(arg, "pair-merge") || str_eq(arg, "twostream") ||
+        str_eq(arg, "jarl")) return PAIR_MERGE;
+
     // Progressive Key (periodic base cipher + per-group constant key drift). Check the
     // variant/beaufort aliases before the bare progkey so a substring never shadows them.
     if (str_eq(arg, "progkey-var") || str_eq(arg, "progkey-v") || str_eq(arg, "pkv"))
@@ -453,6 +457,7 @@ const char *cipher_type_name(int type) {
         case COMPRESSOCRAT:           return "Compressocrat";
         case ENIGMA:                  return "Enigma";
         case CHAOCIPHER:              return "Chaocipher";
+        case PAIR_MERGE:              return "Pair-merge (two-stream unit) transposition";
         default:                      return NULL;
     }
 }
@@ -562,6 +567,7 @@ const char *cipher_type_aliases(int type) {
         case COMPRESSOCRAT:           return "compressocrat, compress, comp";
         case ENIGMA:                  return "enigma, enig";
         case CHAOCIPHER:              return "chaocipher, chao";
+        case PAIR_MERGE:              return "pairmerge, pair-merge, twostream, jarl";
         default:                      return NULL;
     }
 }

@@ -507,6 +507,20 @@ The recurring ideas behind the per-cipher solvers — apply these when adding a 
 
 Documented structural facts (asserted or characterized in the solver tests), not solver bugs:
 
+- **Pair-merge** (`-type pairmerge`/`jarl`, type 97) — keyless: plaintext units are dealt
+  in order to two row-streams of a grid, so the plaintext is an order-preserving merge of
+  the streams. Solved by an **exact Viterbi** over (A used, B used, n-gram context) with the
+  space-inclusive sixgram `.ngbin` + a per-non-word dictionary penalty, sweeping every row
+  split, unit size 1..3 and both reading orders. It reads the cipher FILE's line layout as
+  the grid (main keeps only line 1). Three findings, all pinned in `test_pair_merge_solver`:
+  (1) the per-cell state cap must be 2^(N-1)·2, not 2^ceil((N-1)/unit) — a skipped space
+  makes a context span more units, and the smaller cap silently dropped the true path;
+  (2) without an MDL term (−log10 C(na+nb, na)) unit 1 always matches or beats unit 3 in
+  row order and wins by overfitting; (3) score punctuation as a break that absorbs the
+  next space (". " = one break) but keep plain double spaces expensive, or the merge uses
+  them as free filler. Row splits are identifiable only up to equivalence (row order can
+  trade the streams' leading rows). Screen phase (K=1, no dict) is `-nthreads`-parallel
+  and deterministic. `run_tests.sh` now strips whitespace from the recovered text too.
 - **Condi** — the plaintext feedback makes the true σ an **isolated needle** (one swap
   cascades the whole downstream decrypt): no local search cracks it blind at any budget.
   The untapped tractable attack is crib-anchored constraint solving of σ.

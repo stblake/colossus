@@ -215,6 +215,7 @@
 #include "tile_solver.h"
 #include "period_column_solver.h"
 #include "period_column_space_solver.h"
+#include "pair_merge_solver.h"
 #include "railfence_solver.h"
 #include "route_solver.h"
 #include "amsco_solver.h"
@@ -384,6 +385,9 @@ void init_config(ColossusConfig *cfg) {
     cfg->trans_depth = 2;              // PERIOD_COLUMN: search compositions up to 2 stages
     cfg->max_gaps = 4;                 // PERIOD_COLUMN_SPACE: default blank/gap insertion budget
     cfg->max_dels = 2;                 // PERIOD_COLUMN_SPACE: default observed-cell deletion budget
+    cfg->unit_size = 0;                // PAIR_MERGE: sweep unit sizes 1..3
+    cfg->stream_order = PM_ORDER_BOTH; // PAIR_MERGE: try column- and row-major stream reading
+    cfg->word_penalty = 4.3;           // PAIR_MERGE: log10 cost of each non-dictionary word
 
     cfg->delimiter = 0;                 // 0 => per-character / 0..25 letter decode (ord())
     cfg->delimiter_present = false;
@@ -779,6 +783,9 @@ static void print_help(const char *prog) {
 "                          (e.g. 69315). Omit to recover it by a blind pre-pass.  [blind]\n"
 "  -maxgaps <n>            Period-column-space: max inserted gap cells.         [4]\n"
 "  -maxdels <n>            Period-column-space: max deleted observed cells.     [2]\n"
+"  -unitsize <n>           Pair-merge: characters per dealt unit (0 = try 1..3). [0]\n"
+"  -streamorder <o>        Pair-merge: stream reading order col | row | both.   [both]\n"
+"  -wordpenalty <x>        Pair-merge: log10 cost per non-dictionary word.      [4.3]\n"
 "  -transperoffset <o> <p> Post-decrypt periodic-decimation transposition stage.\n"
 "  -transmatrix <w1> <w2> <cw|ccw>  Post-decrypt double-rotation transposition.\n"
 "\n", prog, prog, prog);
@@ -1320,6 +1327,20 @@ int main(int argc, char **argv) {
             // delete (spuriously-added-character repair). Default 2.
             cfg.max_dels = atoi(argv[++i]);
             printf("-maxdels %d\n", cfg.max_dels);
+        } else if (strcmp(argv[i], "-unitsize") == 0) {
+            // PAIR_MERGE: characters per dealt unit (0 = sweep 1..3). Default 0.
+            cfg.unit_size = atoi(argv[++i]);
+            printf("-unitsize %d\n", cfg.unit_size);
+        } else if (strcmp(argv[i], "-streamorder") == 0) {
+            // PAIR_MERGE: how each stream fills its rows: col (unit-column major), row, both.
+            const char *o = argv[++i];
+            cfg.stream_order = (strcmp(o, "col") == 0) ? PM_ORDER_COL :
+                               (strcmp(o, "row") == 0) ? PM_ORDER_ROW : PM_ORDER_BOTH;
+            printf("-streamorder %s\n", o);
+        } else if (strcmp(argv[i], "-wordpenalty") == 0) {
+            // PAIR_MERGE: log10 penalty per completed non-dictionary word (0 = off). Default 4.3.
+            cfg.word_penalty = atof(argv[++i]);
+            printf("-wordpenalty %g\n", cfg.word_penalty);
         } else if (strcmp(argv[i], "-period") == 0) {
             // Bifid/Trifid: pin the fractionation period (block size) vs estimating it.
             // For Twin Bifid/Trifid this pins the FIRST message's period (see -period2).
@@ -1442,6 +1463,8 @@ int main(int argc, char **argv) {
         printf("\nAttacking a period column order transposition (periodic column permutation, composable to 2 stages).\n\n");
     } else if (cfg.cipher_type == PERIOD_COLUMN_SPACE) {
         printf("\nAttacking a period column order transposition, space-robust (inserts searched blank/gap cells for dropped-character repair).\n\n");
+    } else if (cfg.cipher_type == PAIR_MERGE) {
+        printf("\nAttacking a pair-merge (two-stream unit) transposition (exact Viterbi merge over row splits).\n\n");
     } else if (cfg.cipher_type == TRANSCOL2_DC) {
         printf("\nAttacking a double columnar transposition (divide & conquer: Index of Digraphic Potential scores K2 independently of K1).\n\n");
     } else if (cfg.cipher_type == RAILFENCE) {
@@ -1911,6 +1934,7 @@ int main(int argc, char **argv) {
                                  (t >= TRANSCOL_L && t <= TRANSTILE) ||
                                  (t == PERIOD_COLUMN) ||
                                  (t == PERIOD_COLUMN_SPACE) ||
+                                 (t == PAIR_MERGE) ||
                                  (t == TRANSCOL2_DC) ||
                                  (t == RAGBABY) ||  // word divisions drive the per-letter numbering
                                  (t == ARISTOCRAT); // word divisions preserved in the spaced report
@@ -2063,6 +2087,11 @@ void solve_cipher(char *ciphertext_str, char *cribtext_str, ColossusConfig *cfg,
     }
     if (cfg->cipher_type == PERIOD_COLUMN_SPACE) {
         solve_period_column_space(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs);
+        return ;
+    }
+    if (cfg->cipher_type == PAIR_MERGE) {
+        solve_pair_merge(ciphertext_str, cribtext_str, cfg, shared,
             cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs);
         return ;
     }

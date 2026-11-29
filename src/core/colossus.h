@@ -126,7 +126,9 @@ typedef struct CribDrag {
 #define ENIGMA             95  // Enigma (rotor machine): Services Enigma I + naval M3/M4; ciphertext-only IoC/ring/plugboard attack (Gillogly) OR Turing-Welchman Bombe (-bombe with a crib); rotors I-VIII, Greek Beta/Gamma, reflectors B/C (+thin), plugboard
 #define CHAOCIPHER         96  // Chaocipher (Byrne 1918): two 26-letter alphabets (left=ciphertext, right=plaintext) each permuted after every letter; key = the two STARTING alphabets; anneal them by n-gram (blind) or Lasry's aggregate-displacement-error reward (known-plaintext/crib)
 
-#define N_CIPHER_TYPES     97   // number of real cipher-type codes (0..96 inclusive)
+#define PAIR_MERGE         97  // Pair-merge / two-stream unit transposition ("jarl"): plaintext units (pairs) dealt in order to two row-streams of a grid, each read column-major or row-major; no key -- exact Viterbi merge of the two streams under a space-inclusive n-gram + dictionary score, sweeping row splits / reading orders / unit sizes
+
+#define N_CIPHER_TYPES     98   // number of real cipher-type codes (0..97 inclusive)
 #define TYPE_ALL         1000   // sentinel for "-type all": sweep every plausible type
 
 // Baconian grouping mode (-baconmode / cfg.bacon_mode): which cover unit is one a/b symbol.
@@ -481,6 +483,9 @@ typedef struct {
     int trans_depth;     // PERIOD_COLUMN: max composed stages to search (default 2)
     int max_gaps;        // PERIOD_COLUMN_SPACE: max blank/gap cells to INSERT (dropped-char repair; default 4)
     int max_dels;        // PERIOD_COLUMN_SPACE: max observed cells to DELETE (added-char repair; default 2)
+    int unit_size;       // PAIR_MERGE: characters per unit (0 = sweep 1..3; default 0)
+    int stream_order;    // PAIR_MERGE: stream reading order, PM_ORDER_COL/ROW/BOTH (default BOTH)
+    double word_penalty; // PAIR_MERGE: log10 penalty per completed non-dictionary word (0 = off; default 4.3)
 
     // Nicodemus block height (rows per block). block_height > 0 pins a single height;
     // 0 => sweep [2 .. max_block_height]. max_block_height 0 => default top of the sweep.

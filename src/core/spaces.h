@@ -19,6 +19,15 @@ SpacesNgramTable *load_spaces_ngrams(const char *filename, int order, bool verbo
 
 void free_spaces_ngrams(SpacesNgramTable *tbl);
 
+// Direct window lookup for solvers that score space-inclusive text themselves (pairmerge).
+// Symbols are 0..25 for A..Z and SPACES_SYM_SPACE (26) for a space; a window of `order`
+// symbols s[0..order-1] has index sum_k s[k] * 27^(order-1-k) (s[0] most significant).
+// Returns log10 P(window), with the table's unseen-window floor. order is 0 for NULL.
+#define SPACES_SYM_SPACE 26
+#define SPACES_SYM_COUNT 27
+int spaces_table_order(const SpacesNgramTable *tbl);
+double spaces_window_logp_idx(const SpacesNgramTable *tbl, long long idx);
+
 // Runs an exact Viterbi word segmentation over indices[0..len-1] (the standard colossus
 // convention: indices[i] >= 0 is a live plaintext alphabet symbol, negative is a passthrough
 // sentinel already carrying a literal character -- e.g. a cipher-native space/punctuation

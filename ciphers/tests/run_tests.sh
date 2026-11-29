@@ -238,6 +238,10 @@ slow | amsco_aca           | amsco         | amsco_aca.txt           | -mincols 
 fast | myszkowski_aca      | myszkowski    | myszkowski_aca.txt      | -nrestarts 30 -nhillclimbs 4000
 fast | redefence_aca       | redefence     | redefence_aca.txt       | -maxcols 7 -nrestarts 15 -nhillclimbs 3000
 slow | cadenus_aca         | cadenus       | cadenus_aca.txt         | -nrestarts 200 -nhillclimbs 6000
+# Pair-merge (two-stream unit, the "jarl" grid cipher): the file's line layout is the grid;
+# exact Viterbi merge over every row split / unit size / reading order. Deterministic.
+fast | pairmerge_pp        | pairmerge     | pairmerge_pp.txt        | -nthreads 4 -spacesngramfile ../../ngram_data/english/english_spaces_sixgrams.ngbin -spacesngramsize 6 -dictionary ../../OxfordEnglishWords.txt
+slow | pairmerge_rows_pp   | pairmerge     | pairmerge_rows_pp.txt   | -nthreads 4 -spacesngramfile ../../ngram_data/english/english_spaces_sixgrams.ngbin -spacesngramsize 6 -dictionary ../../OxfordEnglishWords.txt
 slow | nihilist_aca        | nihilist      | nihilist_aca.txt        | -nrestarts 400 -nhillclimbs 6000
 slow | swagman_aca         | swagman       | swagman_aca.txt         | -nrestarts 300 -nhillclimbs 6000
 fast | grille_aca          | grille        | grille_aca.txt          | -nrestarts 300 -nhillclimbs 6000
@@ -335,7 +339,10 @@ while IFS='|' read -r tier name type cipher extra; do
         continue
     fi
     expected=$(tr -d '[:space:]' < "$sol")
-    acc=$(accuracy "$got" "$expected")
+    # Compare letters/punctuation only: strip whitespace from the recovered text too, so a
+    # solver that carries word spaces through (e.g. pairmerge) is not misaligned against
+    # the whitespace-stripped solution. A no-op for every space-free recovery.
+    acc=$(accuracy "$(printf '%s' "$got" | tr -d '[:space:]')" "$expected")
     total=$((total + 1))
     acc_sum=$(awk -v a="$acc_sum" -v b="$acc" 'BEGIN{printf "%.4f", a + b}')
 
