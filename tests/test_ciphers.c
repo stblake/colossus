@@ -177,6 +177,99 @@ static void test_quagmire_matches_vigenere(void) {
     }
 }
 
+// --- Quagmire / Vigenere on spaced text (sentinels) -----------------------
+//
+// decode_cipher() stores spaces/punctuation as NEGATIVE sentinel indices. The
+// Quagmire primitives (which Vigenere and Quagmire I-IV decrypt through) must pass
+// them through unchanged and must NOT index their 26-entry tables with them (that
+// was an out-of-bounds read, bugfixes/bug6). The cycleword still advances over every
+// cell: the key is aligned to cipher POSITIONS, matching engine_build_hist.
+
+#define SENT_SPACE  (-1)
+#define SENT_PERIOD (-2)
+
+// A-Z / ' ' / '.' string -> indices (letters 0..25, sentinels negative).
+static void spaced_to_indices(const char *s, int out[]) {
+    for (int i = 0; s[i]; i++)
+        out[i] = (s[i] == ' ') ? SENT_SPACE : (s[i] == '.') ? SENT_PERIOD : s[i] - 'A';
+}
+
+// Known answer: ATTACK AT DAWN under Vigenere key LEMON, key aligned to positions
+// (the spaces at 6 and 9 consume key letters L and E). Hand-checkable: position 7 is
+// A+M = M, position 8 is T+O = H.
+static void test_quagmire_sentinel_known_answer(void) {
+    const char *pt_s = "ATTACK AT DAWN", *ct_s = "LXFOPV MH OEIB";
+    int len = 14, straight[ALPHABET_SIZE];
+    for (int i = 0; i < ALPHABET_SIZE; i++) straight[i] = i;
+    int P[14], C[14], expected[14], back[14], cw[5];
+    spaced_to_indices(pt_s, P);
+    spaced_to_indices(ct_s, expected);
+    str_to_indices("LEMON", cw);
+
+    quagmire_encrypt(C, P, len, straight, straight, cw, 5, false);
+    CHECK(arrays_equal(C, expected, len), "quagmire(straight) spaced KAT encrypt mismatch");
+    quagmire_decrypt(back, expected, len, straight, straight, cw, 5, false);
+    CHECK(arrays_equal(back, P, len), "quagmire(straight) spaced KAT decrypt mismatch");
+}
+
+// Random spaced text, Q4 / Q3 / straight (Vigenere) alphabets, both tableaus:
+//  1. sentinel cells come out exactly as they went in (encrypt and decrypt);
+//  2. every LETTER cell equals the cell of the same position in the all-letter
+//     encryption of the text with the sentinels replaced by letters -- i.e. the key is
+//     position-aligned and the sentinels never shift it;
+//  3. decrypt(encrypt(P)) == P.
+static void test_quagmire_sentinel_roundtrip(void) {
+    int lens[] = {1, 26, 97, 336};
+    int cwlens[] = {1, 5, 13};
+    int straight[ALPHABET_SIZE];
+    for (int i = 0; i < ALPHABET_SIZE; i++) straight[i] = i;
+
+    for (int li = 0; li < 4; li++) {
+        int len = lens[li];
+        for (int ci = 0; ci < 3; ci++) {
+            int cwlen = cwlens[ci];
+            for (int variant = 0; variant <= 1; variant++) {
+                for (int kind = 0; kind < 3; kind++) {   // 0 = Q4, 1 = Q3, 2 = Vigenere
+                    int a1[ALPHABET_SIZE], a2[ALPHABET_SIZE], cw[MAX_CYCLEWORD_LEN];
+                    int P[MAX_CIPHER_LENGTH], Pfill[MAX_CIPHER_LENGTH];
+                    int C[MAX_CIPHER_LENGTH], Cfill[MAX_CIPHER_LENGTH], back[MAX_CIPHER_LENGTH];
+                    random_alphabet(a1);
+                    random_alphabet(a2);
+                    int *pt = (kind == 2) ? straight : a1;
+                    int *ct = (kind == 0) ? a2 : pt;
+                    for (int i = 0; i < cwlen; i++) cw[i] = rand_int(0, ALPHABET_SIZE);
+
+                    // ~1 in 5 cells a space, ~1 in 25 a period (and always one sentinel
+                    // at position 0 so even len=1 exercises the pass-through).
+                    random_text(P, len);
+                    for (int i = 0; i < len; i++) {
+                        int r = rand_int(0, 25);
+                        if (i == 0 || r < 5) P[i] = (r == 0) ? SENT_PERIOD : SENT_SPACE;
+                    }
+                    for (int i = 0; i < len; i++) Pfill[i] = (P[i] < 0) ? rand_int(0, ALPHABET_SIZE) : P[i];
+
+                    quagmire_encrypt(C, P, len, pt, ct, cw, cwlen, variant);
+                    quagmire_encrypt(Cfill, Pfill, len, pt, ct, cw, cwlen, variant);
+                    int pass_ok = 1, align_ok = 1;
+                    for (int i = 0; i < len; i++) {
+                        if (P[i] < 0) { if (C[i] != P[i]) pass_ok = 0; }
+                        else if (C[i] != Cfill[i]) align_ok = 0;
+                    }
+                    CHECK(pass_ok, "quagmire kind=%d sentinel not passed through (encrypt) len=%d cwlen=%d variant=%d",
+                          kind, len, cwlen, variant);
+                    CHECK(align_ok, "quagmire kind=%d key not position-aligned over sentinels len=%d cwlen=%d variant=%d",
+                          kind, len, cwlen, variant);
+
+                    quagmire_decrypt(back, C, len, pt, ct, cw, cwlen, variant);
+                    CHECK(arrays_equal(back, P, len),
+                          "quagmire kind=%d spaced round-trip len=%d cwlen=%d variant=%d",
+                          kind, len, cwlen, variant);
+                }
+            }
+        }
+    }
+}
+
 // --- Autokey (Vigenere / Quagmire / Beaufort / Porta tableaus) ------------
 //
 // Plaintext autokey: the key stream is the primer followed by the plaintext.
@@ -299,6 +392,8 @@ int main(void) {
     test_porta();
     test_quagmire_roundtrip();
     test_quagmire_matches_vigenere();
+    test_quagmire_sentinel_known_answer();
+    test_quagmire_sentinel_roundtrip();
     test_autokey_known_answer();
     test_autokey_roundtrip();
 

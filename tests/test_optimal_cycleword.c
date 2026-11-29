@@ -81,6 +81,47 @@ static void check_recovery(const char *name, int cipher_type, int variant,
         "%s: recovered cycleword != planted (cwlen=%d, len=%d)", name, cwlen, len);
 }
 
+// Spaced ciphertext (negative sentinels from decode_cipher). The standalone histogram
+// path (hist_by_col == NULL) used to index local_hist[sentinel] out of bounds. It must
+// skip sentinels while keeping the key aligned to cipher POSITIONS (the column of cell i
+// is i % cwlen, sentinel or not), exactly like engine_build_hist. Checks:
+//  1. the planted key is still recovered with ~1 in 5 cells a sentinel;
+//  2. the standalone path agrees with an explicit sentinel-skipping per-column histogram
+//     passed via hist_by_col (the engine's path), for every tableau.
+// On the pre-fix code the out-of-bounds write usually lands harmlessly on the stack, so
+// these checks pass at -O0; build with -fsanitize=address,undefined to see it reported.
+static void check_sentinel_recovery(const char *name, int cipher_type, int variant,
+    int pt[], int ct[], int cwlen, int rows_per_col) {
+
+    int len = cwlen * rows_per_col;
+    int P[MAX_CIPHER_LENGTH], C[MAX_CIPHER_LENGTH];
+    int planted_cw[MAX_CYCLEWORD_LEN], rec_standalone[MAX_CYCLEWORD_LEN], rec_hist[MAX_CYCLEWORD_LEN];
+
+    for (int i = 0; i < len; i++) P[i] = sample_english_letter();
+    for (int i = 0; i < cwlen; i++) planted_cw[i] = ct[rand_int(0, ALPHABET_SIZE)];
+
+    ColossusConfig cfg;
+    cfg.cipher_type = cipher_type;
+    cfg.variant = variant;
+    if (cipher_type == VIGENERE) vigenere_encrypt(C, P, len, planted_cw, cwlen, variant);
+    else quagmire_encrypt(C, P, len, pt, ct, planted_cw, cwlen, variant);
+
+    // Overwrite ~20% of the ciphertext cells with space / period sentinels.
+    for (int i = 0; i < len; i++) if (rand_int(0, 5) == 0) C[i] = rand_int(0, 2) ? -1 : -2;
+
+    static int hist[MAX_CYCLEWORD_LEN * ALPHABET_SIZE];
+    for (int k = 0; k < cwlen * ALPHABET_SIZE; k++) hist[k] = 0;
+    for (int i = 0; i < len; i++) if (C[i] >= 0) hist[(i % cwlen) * ALPHABET_SIZE + C[i]]++;
+
+    derive_optimal_cycleword(&cfg, C, len, pt, ct, rec_standalone, cwlen, NULL);
+    derive_optimal_cycleword(&cfg, C, len, pt, ct, rec_hist, cwlen, hist);
+
+    CHECK(arrays_equal(rec_standalone, planted_cw, cwlen),
+        "%s spaced: recovered cycleword != planted (cwlen=%d, len=%d)", name, cwlen, len);
+    CHECK(arrays_equal(rec_standalone, rec_hist, cwlen),
+        "%s spaced: standalone histogram path disagrees with hist_by_col path", name);
+}
+
 int main(void) {
     seed_rand(424242u);
 
@@ -124,6 +165,13 @@ int main(void) {
     check_recovery("quagmire4", QUAGMIRE_4, 0, pt, ct, 5, rows);
     check_recovery("quagmire4-variant", QUAGMIRE_4, 1, pt, ct, 4, rows);
     check_recovery("quagmire3", QUAGMIRE_3, 0, pt, pt, 6, rows); // PT == CT
+
+    // Spaced ciphertext: sentinels skipped, key position-aligned (bugfixes/bug5, bug6).
+    check_sentinel_recovery("vigenere", VIGENERE, 0, straight, straight, 5, rows);
+    check_sentinel_recovery("vigenere-variant", VIGENERE, 1, straight, straight, 4, rows);
+    check_sentinel_recovery("quagmire4", QUAGMIRE_4, 0, pt, ct, 5, rows);
+    check_sentinel_recovery("quagmire4-variant", QUAGMIRE_4, 1, pt, ct, 4, rows);
+    check_sentinel_recovery("quagmire3", QUAGMIRE_3, 0, pt, pt, 6, rows);
 
     printf("\n%d checks, %d failures\n", checks, failures);
     if (failures) {
