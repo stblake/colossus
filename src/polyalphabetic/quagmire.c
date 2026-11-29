@@ -87,11 +87,17 @@ void quagmire_decrypt(int decrypted[], int cipher_indices[], int cipher_len,
 
     // Walk the period with an increment-and-wrap counter instead of `i %
     // cycleword_len`, removing an integer division from every character.
+    //
+    // Space/punctuation sentinels (negative indices from decode_cipher) pass through
+    // unchanged. The cycleword still advances over them: the key is aligned to cipher
+    // POSITIONS, the same convention as engine_build_hist (which skips sentinels but
+    // advances its column counter on every cell).
     int cw_idx = 0;
     for (i = 0; i < cipher_len; i++) {
-        posn_keyword = ct_inverse[cipher_indices[i]];
         posn_cycleword = cw_pos[cw_idx];
         if (++cw_idx == cycleword_len) cw_idx = 0;
+        if (cipher_indices[i] < 0) { decrypted[i] = cipher_indices[i]; continue; }
+        posn_keyword = ct_inverse[cipher_indices[i]];
 
         if (variant) {
             indx = (posn_keyword + posn_cycleword)%g_alpha;
@@ -125,9 +131,11 @@ void quagmire_encrypt(int encrypted[], int plaintext_indices[], int cipher_len,
 
     int cw_idx = 0;
     for (i = 0; i < cipher_len; i++) {
-        posn_keyword = pt_inverse[plaintext_indices[i]];
         posn_cycleword = cw_pos[cw_idx];
         if (++cw_idx == cycleword_len) cw_idx = 0;
+        // Sentinels pass through; the key still advances (see quagmire_decrypt).
+        if (plaintext_indices[i] < 0) { encrypted[i] = plaintext_indices[i]; continue; }
+        posn_keyword = pt_inverse[plaintext_indices[i]];
 
         if (variant) {
             indx = (posn_keyword - posn_cycleword)%g_alpha;

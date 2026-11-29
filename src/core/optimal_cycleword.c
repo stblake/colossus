@@ -166,8 +166,11 @@ void derive_optimal_cycleword(
         } else {
             // Standalone path: histogram this column's ciphertext chars locally.
             for (c = 0; c < g_alpha; c++) local_hist[c] = 0;
-            for (row = 0; row * cycleword_len + col < cipher_len; row++)
-                local_hist[cipher_indices[row * cycleword_len + col]]++;
+            // Skip space/punctuation sentinels (negative), as engine_build_hist does.
+            for (row = 0; row * cycleword_len + col < cipher_len; row++) {
+                int cc = cipher_indices[row * cycleword_len + col];
+                if (cc >= 0) local_hist[cc]++;
+            }
             hist = local_hist;
         }
 

@@ -106,7 +106,9 @@ static int estimate_period_ioc(const int *cipher, int len, int Pmax) {
         for (int c = 0; c < P; c++) {
             int hist[ALPHABET_SIZE]; memset(hist, 0, sizeof(hist));
             int n = 0;
-            for (int i = c; i < len; i += P) { hist[cipher[i]]++; n++; }
+            // Space/punctuation sentinels (negative) occupy a key position but are
+            // not substituted, so they are skipped (cf. engine_build_hist).
+            for (int i = c; i < len; i += P) if (cipher[i] >= 0) { hist[cipher[i]]++; n++; }
             if (n < 2) continue;
             double s = 0.0;
             for (int k = 0; k < g_alpha; k++) s += (double) hist[k] * (hist[k] - 1);
