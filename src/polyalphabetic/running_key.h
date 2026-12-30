@@ -21,7 +21,30 @@
 #define RK_BEAUFORT 1   // C = (K - P) mod 26 ;  P = (K - C) mod 26   (reciprocal)
 #define RK_VARIANT  2   // C = (P - K) mod 26 ;  P = (C + K) mod 26
 #define RK_PORTA    3   // reciprocal half-alphabet, shift = K/2      (P = enc = dec)
-#define RK_N_FAMILIES 4
+#define RK_N_FAMILIES 4   // the straight-alphabet families swept by default
+
+// Running Key I-IV (the cipher generator's "Running Key I..IV"): the Quagmire I-IV tableaux
+// with the running-key letter as the per-position indicator. Same conventions as posoffset.c /
+// the generator: Q1 = keyed PLAINTEXT alphabet AP (shift = k - APinv['A']), Q2 = keyed CIPHERTEXT
+// alphabet AC (shift = ACinv[k]), Q3 = one keyed alphabet both sides, Q4 = independent AP / AC.
+// The alphabets live in process-wide tables set ONCE before a solve (rk_set_quag_alphabets) and
+// only read during the search, so rk_encode/decode_char and the whole blind / known-key / crib
+// machinery serve these families unchanged.
+#define RK_Q1 4
+#define RK_Q2 5
+#define RK_Q3 6
+#define RK_Q4 7
+void rk_set_quag_alphabets(const int AP[], const int AC[]);
+
+// Quagmire running-key decode against EXPLICIT alphabets (the alphabet-annealing known-key
+// search, whose alphabets are per-state). kind = 1..4.
+static inline int rkq_decode(int c, int k, int kind, const int AP[], const int APinv[],
+                             const int ACinv[]) {
+    int s = (kind == 1) ? k - APinv[0] : ACinv[k];
+    int idx = (ACinv[c] - s) % 26;
+    if (idx < 0) idx += 26;
+    return AP[idx];
+}
 
 // Single-character encode/decode against one key letter (exposed for the solver's
 // beam warm start and incremental fast path).

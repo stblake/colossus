@@ -2,6 +2,7 @@
 #include "running_key.h"
 #include "engine.h"
 #include "scoring.h"
+#include "keyed_alpha.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -373,12 +374,165 @@ static const CipherModel RUNNING_KEY_MODEL = {
 };
 
 // ===================================================================
+//  Running Key I-IV with UNKNOWN keyed alphabets and a KNOWN key text
+// ===================================================================
+//
+// -rkquag 1..4 selects the Quagmire tableau (the cipher generator's Running Key I-IV). With the
+// alphabets pinned (-plaintextkeyword / -ciphertextkeyword) the families run through the main
+// RUNNING_KEY_MODEL above via rk_set_quag_alphabets. With a known running-key text but unknown
+// alphabets, the key stream is fixed and only the keyed alphabet(s) are unknown -- a small
+// keyword-structured search: anneal AP / AC with the variable-length keyed-alphabet move and
+// score the plaintext n-gram. (Blind keyed running key -- both the key text AND the alphabets
+// unknown -- is not offered: blind straight running key is already gamed, see the header.)
+
+typedef struct {
+    int n, kind;                  // kind 1..4
+    const int *key;               // the known running-key stream [n]
+    int kmin, kmax;
+    bool pin_ap, pin_ac;
+    int user_ap[26], user_ac[26], user_kap, user_kac;
+} RkqScratch;
+
+#define RKQ_IOC_WEIGHT 60.0     // ~1.7 score units between random (0.038) and English (0.066) IoC
+
+static bool rkq_has_ap(int kind) { return kind != 2; }
+static bool rkq_has_ac(int kind) { return kind == 2 || kind == 4; }
+
+static int rkq_enumerate(const SolverCtx *ctx, SolverConfig *out, int cap) {
+    (void) ctx;
+    if (cap < 1) return 0;
+    out[0].period = 0; out[0].j = out[0].k = 0; out[0].aux[0] = out[0].aux[1] = 0;
+    return 1;
+}
+
+static void rkq_seed(const SolverCtx *ctx, const SolverConfig *cc, SolverState *st) {
+    (void) cc;
+    const RkqScratch *a = (const RkqScratch *) ctx->model_scratch;
+    int span = a->kmax - a->kmin + 1;
+    for (int i = 0; i < 26; i++) st->pt_keyword[i] = st->ct_keyword[i] = i;
+    st->aux[1] = st->aux[2] = 0;
+    if (rkq_has_ap(a->kind)) {
+        if (a->pin_ap) { memcpy(st->pt_keyword, a->user_ap, sizeof a->user_ap); st->aux[1] = a->user_kap; }
+        else { st->aux[1] = a->kmin + rand_int(0, span); ka_random(st->pt_keyword, 26, st->aux[1]); }
+    }
+    if (a->kind == 3) { memcpy(st->ct_keyword, st->pt_keyword, sizeof st->pt_keyword); st->aux[2] = st->aux[1]; }
+    if (rkq_has_ac(a->kind)) {
+        if (a->pin_ac) { memcpy(st->ct_keyword, a->user_ac, sizeof a->user_ac); st->aux[2] = a->user_kac; }
+        else { st->aux[2] = a->kmin + rand_int(0, span); ka_random(st->ct_keyword, 26, st->aux[2]); }
+    }
+    st->key_len = 0;
+}
+
+static void rkq_perturb(const SolverCtx *ctx, const SolverConfig *cc, SolverState *st, bool *fp) {
+    (void) cc; (void) fp;
+    const RkqScratch *a = (const RkqScratch *) ctx->model_scratch;
+    bool can_ap = rkq_has_ap(a->kind) && !a->pin_ap, can_ac = rkq_has_ac(a->kind) && !a->pin_ac;
+    if (!can_ap && !can_ac) return;
+    if (can_ap && (!can_ac || frand() < 0.5)) {
+        ka_perturb(st->pt_keyword, 26, &st->aux[1], a->kmin, a->kmax);
+        if (a->kind == 3) { memcpy(st->ct_keyword, st->pt_keyword, sizeof st->pt_keyword); st->aux[2] = st->aux[1]; }
+    } else {
+        ka_perturb(st->ct_keyword, 26, &st->aux[2], a->kmin, a->kmax);
+    }
+}
+
+static void rkq_copy(const SolverConfig *cc, const SolverState *src, SolverState *dst) {
+    (void) cc;
+    memcpy(dst->pt_keyword, src->pt_keyword, sizeof src->pt_keyword);
+    memcpy(dst->ct_keyword, src->ct_keyword, sizeof src->ct_keyword);
+    dst->aux[1] = src->aux[1]; dst->aux[2] = src->aux[2]; dst->key_len = 0;
+}
+
+static void rkq_decrypt_hook(const SolverCtx *ctx, const SolverConfig *cc, SolverState *st,
+                             int *out, double *score_adjust) {
+    (void) cc;
+    const RkqScratch *a = (const RkqScratch *) ctx->model_scratch;
+    int APinv[26], ACinv[26];
+    ka_invert(st->pt_keyword, APinv, 26);
+    ka_invert(st->ct_keyword, ACinv, 26);
+    for (int i = 0; i < a->n; i++)
+        out[i] = rkq_decode(ctx->cipher[i], a->key[i], a->kind, st->pt_keyword, APinv, ACinv);
+    // Decoupling reward for a SEARCHED ciphertext alphabet (Q2/Q4): for a fixed AC the index stream
+    // x_i = ACinv[c_i] - shift(k_i) is a MONOALPHABETIC image of the plaintext through AP, so its
+    // IoC is English-level only at the true AC, whatever AP is. Without it the joint (AP, AC)
+    // landscape is flat in AC until AP is also nearly right (Running Key IV fails at any budget).
+    *score_adjust = 0.0;
+    if (rkq_has_ac(a->kind) && !a->pin_ac) {
+        int h[26] = {0};
+        for (int i = 0; i < a->n; i++) {
+            int x = (ACinv[ctx->cipher[i]] - ACinv[a->key[i]]) % 26;
+            h[x < 0 ? x + 26 : x]++;
+        }
+        long pairs = 0;
+        for (int x = 0; x < 26; x++) pairs += (long) h[x] * (h[x] - 1);
+        double ioc = (double) pairs / ((double) a->n * (a->n - 1));
+        *score_adjust = RKQ_IOC_WEIGHT * ioc;
+    }
+}
+
+static void rkq_report(const SolverCtx *ctx, const SolverConfig *cc, const SolverState *st,
+                       double score, int *decrypted) {
+    (void) cc;
+    ColossusConfig *cfg = ctx->cfg;
+    const RkqScratch *a = (const RkqScratch *) ctx->model_scratch;
+    int n = a->n;
+    char kw1[32] = "", kw2[32] = "";
+    if (rkq_has_ap(a->kind)) ka_keyword_string(st->pt_keyword, st->aux[1], kw1);
+    if (a->kind == 2) ka_keyword_string(st->ct_keyword, st->aux[2], kw1);
+    if (a->kind == 4) ka_keyword_string(st->ct_keyword, st->aux[2], kw2);
+    int n_words = 0;
+    static _Thread_local char pts[MAX_CIPHER_LENGTH + 1];
+    for (int i = 0; i < n; i++) pts[i] = index_to_char(decrypted[i]);
+    pts[n] = '\0';
+    if (cfg->dictionary_present && ctx->shared->dict != NULL)
+        n_words = find_dictionary_words(pts, ctx->shared->dict, ctx->shared->n_dict_words,
+                                        ctx->shared->max_dict_word_len);
+    const char *fam = rk_family_name(RK_Q1 + a->kind - 1);
+    printf("\nResult Score: %.2f | Words: %d | family=%s | mode=known-key | keyword=%s%s%s\n",
+        score, n_words, fam, kw1, kw2[0] ? " | keyword2=" : "", kw2);
+    print_text(ctx->cipher, n);
+    printf("\n");
+    print_text(decrypted, n);
+    printf("\n");
+    print_solution_check(decrypted, n);
+    print_spaces_line(g_spaces_table, decrypted, n);
+    printf("%s\n", ctx->cribtext);
+    if (ctx->result) {
+        ctx->result->solved = true;
+        ctx->result->cipher_type = cfg->cipher_type;
+        ctx->result->score = score;
+        ctx->result->n_words = n_words;
+        ctx->result->cycleword_len = 0;
+        vec_copy(decrypted, ctx->result->decrypted, n);
+        ctx->result->decrypted_len = n;
+    }
+    if (cfg->dictionary_present)
+        printf(">>> %.2f, %d, %d, family=%s, mode=known-key, keyword=%s%s%s, ",
+            score, n_words, cfg->cipher_type, fam, kw1, kw2[0] ? "/" : "", kw2);
+    else
+        printf(">>> %.2f, %d, family=%s, mode=known-key, keyword=%s%s%s, ",
+            score, cfg->cipher_type, fam, kw1, kw2[0] ? "/" : "", kw2);
+    printf("%s, ", cfg->batch_present ? "BATCH" : cfg->ciphertext_file);
+    print_text(ctx->cipher, n);
+    printf(", ");
+    print_text(decrypted, n);
+    printf("\n");
+}
+
+static const CipherModel RKQ_ALPHA_MODEL = {
+    .name = "running-key-quagmire", .shape = SHAPE_ANNEAL, .needs_hist = false,
+    .enumerate_configs = rkq_enumerate, .key_len = NULL,
+    .seed = rkq_seed, .perturb = rkq_perturb, .copy_state = rkq_copy,
+    .decrypt = rkq_decrypt_hook, .report = rkq_report,
+};
+
+// ===================================================================
 //  Key-file loader (known-key mode)
 // ===================================================================
 
 // Load a running-key TEXT from a file, keeping only letters (uppercased), into out[]
 // as alphabet indices. Returns the number of letters read (<= cap).
-static int rk_load_key(const char *filename, int out[], int cap) {
+int rk_load_key(const char *filename, int out[], int cap) {
     FILE *fp = fopen(filename, "r");
     if (!fp) return -1;
     int len = 0, ch;
@@ -424,7 +578,69 @@ void solve_running_key(char *ciphertext_str, char *cribtext_str,
     RkScratch scratch;
     scratch.n = cipher_len;
     scratch.n_families = 0;
-    if (cfg->beaufort) {
+    if (cfg->rk_quag >= 1 && cfg->rk_quag <= 4) {
+        // Running Key I-IV. Pinned alphabets -> the Quagmire family runs through the main model
+        // (blind / known-key / crib, unchanged); unknown alphabets need the known key text.
+        int kind = cfg->rk_quag;
+        int AP[26], AC[26], kap = 0, kac = 0;
+        bool have_ap = false, have_ac = false;
+        for (int i = 0; i < 26; i++) AP[i] = AC[i] = i;
+        // Q1-Q3 take ONE keyword (-plaintextkeyword, or -ciphertextkeyword for Q2); Q4 takes both.
+        if (cfg->user_plaintext_keyword_present) {
+            if (kind == 2) { kac = ka_from_string(cfg->user_plaintext_keyword, AC, 26); have_ac = true; }
+            else           { kap = ka_from_string(cfg->user_plaintext_keyword, AP, 26); have_ap = true; }
+        }
+        if (cfg->user_ciphertext_keyword_present && (kind == 2 || kind == 4)) {
+            kac = ka_from_string(cfg->user_ciphertext_keyword, AC, 26); have_ac = true;
+        }
+        if (kind == 3 && have_ap) { memcpy(AC, AP, sizeof AP); have_ac = true; }
+        bool pinned = (kind == 1 && have_ap) || (kind == 2 && have_ac) || (kind == 3 && have_ap) ||
+                      (kind == 4 && have_ap && have_ac);
+        if (pinned) {
+            rk_set_quag_alphabets(AP, AC);
+            scratch.families[scratch.n_families++] = RK_Q1 + kind - 1;
+        } else {
+            if (!cfg->runningkey_present) {
+                printf("\n\nERROR: Running Key %s with unknown keyed alphabets needs the key text "
+                       "(-runningkeyfile); pin the alphabets (-plaintextkeyword / -ciphertextkeyword) "
+                       "for a blind or crib solve.\n\n", kind == 1 ? "I" : kind == 2 ? "II" : kind == 3 ? "III" : "IV");
+                return;
+            }
+            static int key_stream[MAX_CIPHER_LENGTH];
+            int klen = rk_load_key(cfg->runningkey_file, key_stream, MAX_CIPHER_LENGTH);
+            if (klen < cipher_len) {
+                printf("\n\nERROR: running-key file '%s' missing or shorter than the ciphertext.\n\n",
+                       cfg->runningkey_file);
+                return;
+            }
+            RkqScratch q;
+            memset(&q, 0, sizeof q);
+            q.n = cipher_len; q.kind = kind; q.key = key_stream;
+            q.kmin = cfg->min_keyword_len > 0 ? cfg->min_keyword_len : 1;
+            q.kmax = cfg->plaintext_max_keyword_len > q.kmin ? cfg->plaintext_max_keyword_len : q.kmin;
+            if (q.kmax > 26) q.kmax = 26;
+            if (q.kmin > q.kmax) q.kmin = q.kmax;
+            if (have_ap) { q.pin_ap = true; memcpy(q.user_ap, AP, sizeof AP); q.user_kap = kap; }
+            if (have_ac) { q.pin_ac = true; memcpy(q.user_ac, AC, sizeof AC); q.user_kac = kac; }
+            // The global defaults (1 x 1000) are far too small for a keyed-alphabet climb; keep
+            // any explicit -nrestarts / -nhillclimbs.
+            // Running Key IV (two independent alphabets) succeeds in only ~2% of restarts even with
+            // the AC-IoC reward (a heavier reward is worse), so it gets many medium-length restarts:
+            // 300 x 6000 solved 6/6 seeds @150 letters where 20 x 20000 solved 2/6.
+            if (cfg->n_restarts == 1 && cfg->n_hill_climbs == 1000) {
+                cfg->n_restarts = (kind == 4) ? 300 : 40;
+                cfg->n_hill_climbs = (kind == 4) ? 6000 : 3000;
+            }
+            if (cfg->verbose)
+                printf("\nrunning-key: Quagmire %d tableau, KNOWN key, keyed alphabet(s) annealed\n", kind);
+            SolverCtx qctx = make_solver_ctx(cfg, shared, cribtext_str,
+                cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs);
+            qctx.model_scratch = &q;
+            qctx.result = result;
+            run_solver(&RKQ_ALPHA_MODEL, &qctx);
+            return;
+        }
+    } else if (cfg->beaufort) {
         scratch.families[scratch.n_families++] = RK_BEAUFORT;
     } else if (cfg->variant) {
         scratch.families[scratch.n_families++] = RK_VARIANT;

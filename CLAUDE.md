@@ -9,10 +9,16 @@ Guidance for working in this repository.
 
 ## Scope
 
-This directory is the **entire project** and the git root. It tracks
-`https://github.com/stblake/colossus` (branch `main`). Everything outside this
-directory is out of scope — git can't see it, and neither should you. (The parent
-folder holds unrelated experiment runs, logs, and candidate dumps; ignore it.)
+This directory (`~/colossus_dev`) is the **development repo** and the git root. It tracks
+`https://github.com/stblake/colossus` (branch `main`). Everything outside this directory
+is out of scope; git can't see it.
+
+Experiments live **elsewhere**, in `~/Documents/Research/post_phd_research/kryptos/solver/`
+and its `src/` subfolder (the old repo location, now an experiment workspace). They call
+the **installed** `colossus` from PATH, not this tree. After a change that experiments
+should pick up, run `sudo make install`. If the n-gram tables changed, also run
+`sudo make install-data`. The regression suite (`ciphers/tests/run_tests.sh`,
+`BIN=../../colossus`) and the tracked `ciphers/*` scripts always test the in-tree build.
 
 ## What this is
 
@@ -45,6 +51,8 @@ src/core/         # cipher-agnostic engine + shared infrastructure
   parse.c           # parse_cipher_type(): string/int aliases -> cipher-type code
   perioc.c          # estimate_cycleword_lengths(): IoC period estimation
   optimal_cycleword.c  # derive_optimal_cycleword(): deterministic per-column frequency attack
+  keyed_alpha.c/.h  # keyword-structured keyed alphabets with the keyword LENGTH in the state
+                    #   (grow/shrink move) -- shared by the cipher-generator ports
   dict.c            # dictionary load + word-finding
   utils.c           # ord/print, decode_cipher/print_cipher (symbol I/O), IoC, chi-squared
 
@@ -78,6 +86,7 @@ src/polygraphic/     # square/cube/matrix ciphers — each: primitive + a Cipher
 
 src/substitution/    # monoalphabetic / homophonic
   indep_solver / homophonic_solver / ragbaby (+ _solver)
+  mtf / dynsub / handcode (+ _solver)   # generator ports: move-to-front, Ritter, hand systems
 
 src/machine/         # rotor machines
   enigma.c/.h            # the Enigma machine primitive (rotors I-VIII, Greek Beta/Gamma,
@@ -85,6 +94,17 @@ src/machine/         # rotor machines
   enigma_solver.c/.h     # ENIGMA_MODEL + solve_enigma(): ciphertext-only IoC/ring/plugboard
                          #   attack (Gillogly), known-key decrypt, dispatch to the Bombe
   enigma_bombe.c         # Turing-Welchman menu + diagonal-board crib attack (solve_enigma_bombe)
+  chaocipher (+ _solver) # Byrne's Chaocipher; constructive KPA
+  chaomachine / chaovariant_solver   # generator: generic two-disk machine (26 variants)
+  wheel / rotormachine (+ _solver)   # generator: single rotor / Kryha / LC4; Typex / M-209 / SIGABA
+
+src/stream/          # generator keystream families
+  keystream (+ _solver)  # pi/e digits, LCG, lagged Fibonacci, Rule 30
+  deckstream (+ _solver) # Solitaire family, Mirdek, RC4/Spritz-26 (dictionary passphrase attack)
+
+src/polyalphabetic/ also holds the generator ports posoffset / stepkey / k4like (+ _solver) and
+  rktrans_solver; src/transposition/ keyless_trans + transkeyless_solver; src/core/ keyed_alpha.c/.h
+  (variable-length keyed alphabets).
 
 makefile  README.md  LICENSE  example.sh
 cipher.txt  crib.txt              # sample ciphertext + crib
@@ -137,8 +157,12 @@ make clean
   off in the makefile.
 - The `CC` line does **not** include `-lm` — links on macOS (clang folds libm into
   libc) but **needs `-lm` on Linux**.
-- `make` also runs `cp colossus ..` (and `../quagmire`), copying the binary outside
-  this dir — predates the repo isolation; the in-tree `./colossus` is what matters.
+- `make install` puts the binary in `$(PREFIX)/bin`, and `make install-data` puts
+  `ngram_data/` + `OxfordEnglishWords.txt` in `$(PREFIX)/share/colossus` (PREFIX=/usr/local,
+  needs sudo). A relative `-ngramfile`/`-dictionary`/`-spacesngramfile` path that isn't
+  in cwd falls back to `$COLOSSUS_DATA`, then that data dir (`resolve_data_path` in
+  `utils.c`; the dir is compiled in via `-DCOLOSSUS_DATADIR`). The cwd copy always wins,
+  so results stay bit-identical.
 - TU lists live in makefile vars, each prefixed with a class dir var (`$(CORE)`,
   `$(POLY)`, `$(TRANS)`, `$(GRAPH)`, `$(SUBST)`): `PRIMITIVES`, `SOLVERS`, and
   `SOLVER_SRC = $(PRIMITIVES) $(SOLVERS) $(CORE)/colossus.c`. Add a new solver module
@@ -171,8 +195,9 @@ make clean
 
 ## Run
 
-Run from this directory (the binary loads its n-gram table, dictionary, and ciphertext
-from cwd).
+From this directory, run `./colossus` (the dev build). Elsewhere, run the installed `colossus`.
+Ciphertext and crib files resolve against cwd. N-gram and dictionary paths fall back to
+the install data dir.
 
 ```bash
 ./example.sh
@@ -199,6 +224,39 @@ Own CipherModels, polyalpha-adjacent:
 - `56/57/58` progkey[-var/-beau] — periodic key + per-group drift; period × progression enumerated.
 - `66/67/68` intkey[-var/-beau] — periodic keyword reset at break points; period swept + strategy enumerated.
 - `69` condi — plaintext-feedback substitution over keyed σ.
+  `-rkquag 1..4` = Running Key I-IV (cipher generator): the Quagmire I-IV tableau with the
+  running-key letter as indicator (families RK_Q1..Q4 in running_key.c, alphabets in setup-time
+  tables). Pinned alphabets (-plaintextkeyword/-ciphertextkeyword) ride the main model (blind /
+  known-key / crib unchanged); UNKNOWN alphabets + known key anneal the alphabets
+  (RKQ_ALPHA_MODEL). FINDING: for a fixed AC the index stream ACinv[c]-ACinv[k] is a monoalphabetic
+  image of the plaintext, so its IoC decouples AC from AP (score_adjust); even so Running Key IV
+  (independent AP, AC) succeeds in only ~2% of restarts -> default 300x6000 (6/6 seeds @150).
+- `99` rktrans/rk-trans (cipher generator "Running Key + Transposition" / "Transposition +
+  Running Key", `-rkorder rt|tr|both`): KNOWN key text, anneal the irregular-columnar read order
+  per (family, K, order); 100% @150 for K up to 13. Blind is not offered (blind RK is gamed).
+- `100` transkeyless/keyless/tkl (cipher generator): keyless / tiny-key transpositions --
+  skip (every n-th, restart at the lowest unvisited; differs from transperoffset when gcd>1),
+  reverse, pair swap, faro (in/out x k), Josephus, 7 grid routes, two scytales, the Z340
+  knight-move diagonal, K3's inscription+rotation (column-major grids, rotations), reversed words
+  and per-word columnar (word-aware: need the ciphertext's spaces), null every n-th. DETERMINISTIC
+  EXHAUSTIVE (one SWEEP config per variant x params), `-transvariant` pins. Solves the real K3
+  blind in <0.1 s (an equivalent grid factorisation, 7 / 84 rows). The null cipher runs only when
+  pinned: a decimation of a decimation can be a contiguous plaintext run (4*50 = 1 mod 199) whose
+  tiled n-gram beats the full decrypt.
+- `98` posoffset/position-offset/poff (cipher generator "Position Offset: ..."): a periodic
+  Vig/Beau/Porta/Autokey/Quagmire I-IV whose every letter is also shifted by a position-only
+  O(n) = sum c*(n mod m), added at the ct / pt / key (14 distinct schemes; `-posbase`,
+  `-offsetplace`). Offset known (`-posoffset +5-12 -posorigin 1`), moduli pinned (`-posmoduli
+  5,12`), or searched. KEY IDEAS: (1) the -optimalcycle per-column derivation generalises exactly
+  to a per-position offset (argmax_s sum monogram[dec(c_i, s, O_i)]; keyed schemes use the
+  polyalpha Mext factoring), so straight schemes solve at seed and keyed ones anneal only their
+  alphabets; (2) for the DECOUPLED schemes (Vig, Beau, Quagmire with the offset on the ct) the
+  offset-removed columnar IoC ranks (offset, P) independently of the key -- the true offset ranks
+  #1 at 200 letters. Non-decoupled schemes (Porta, Autokey, Quagmire pt/key) have no such
+  statistic (columns are monoalphabetic only at lcm(P, moduli)), so a blind offset there needs
+  `-posmoduli` or `-posexhaustive`. A modulus dividing P is absorbed into the key (equivalent
+  offset/indicator). Quagmire pt placement is ~5x rougher than ct/key. Keyed alphabets use the
+  variable-length keyword move (`src/core/keyed_alpha.c`), so keyword length is not swept.
 - `90` running-key/runningkey/rk — Vigenère-family with a running-TEXT key (key length ==
   message length, no period). ACA self-keyed by default (the plaintext's first half is its own
   running key, so the whole 2N passage is recovered) — `-indepkey` for an independent-key text,
@@ -391,6 +449,97 @@ Substitution:
   (one solver core: free 26-perm climbed by n-gram with the homophonic incremental fast path;
   word divisions preserved for the Aristocrat's spaced report, dropped/5-grouped for the
   Patristocrat; -logprob).
+- `101` mtf/mtb (cipher generator Move-to-Front / Move-to-Back): self-organising keyed list.
+  FINDING: the list moves are position-only, so decoding from a relabelled start relabels the
+  plaintext -- the straight-alphabet decode is a MONOALPHABETIC image of the plaintext. MTF/MTB is
+  solved EXACTLY as a Patristocrat on that image (mode picked by IoC 0.069 vs 0.036; starting
+  alphabet read off the substitution). Same capability as a Patristocrat.
+- `102` dynsub/ritter (Dynamic Substitution): keyed table whose used entry is swapped with a
+  cycling confusion-keyword position per letter. FINDING: NOT a needle -- a wrong starting slot
+  only misdecodes where it is looked up, so the blind anneal (keyed table + confusion letters per
+  period) recovers ~95-97% @160-200; a crib prefix lifts it to 100%. With the confusion word known
+  (-dynconfusion) a crib pins starting slots by a linear constructive walk.
+- `103` stepkey/sk (cipher generator Control/Other + collection shifts), `-stepvariant`:
+  progcaesar / fibshift / wordcaesar / delta / neighbour (exhaustive SWEEP cells, 100% blind in
+  ~0.1 s) and parity (Thue-Morse two-table joint anneal) form the default sweep; beat (two-gear
+  coordinate ascent; LENGTH-LIMITED: p1+p2 ~50 unknowns -> ~97% @600, fails @200), progstep
+  (keyed alphabet + block drift; ~700 configs, pin -period block / -progression step) and noise
+  (exhaustive 2^31 mulberry32 seeds, threaded, -noiserange; crib = exact filter; a 12-letter
+  monogram prefilter lets random seeds win -> 32 letters / top 512) run only when pinned.
+- `104` chaovariant/chaov (the generator's 26 Chaocipher-family types incl. Byrne's; `-chaovariant`):
+  generic two-disk machine spec (chaomachine.c; default == chaocipher.c) + compositions (cascade,
+  Vigenere pre/post, progressive, OFB, single wheel). Attack = the type-96 constructive KPA
+  generalised (read offset, position-only steps applied to partial disks + origin maps, resets;
+  unknown cut/read/period/OFB seed swept; every consistent key n-gram ranked, not the first).
+  FINDINGS: (1) the rotation GAUGE (pin the first placement) is valid ONLY when the first letter
+  gets exactly one splice and both disks splice -- false for double/triple splice, fixed or MTF
+  disks, compositions (checked empirically per variant); assuming it silently excluded the true key.
+  (2) Reliable across keys: chaocipher, single_wheel, symmetric, swapped_disks, counter_step,
+  mtf_wheels; KEY-DEPENDENT (node cap on some keys): cut/offset/reverse/alternating/reset variants;
+  beyond the DFS (early both-new branching, no gauge): double/triple splice, fixed disk, keyed
+  rotation/splices, compositions. (3) the KPA DFS needs the duplicate-letter guard (placing a new
+  letter into a disk that already holds it). `-kpanodes` raises the cap. Blind = needle.
+- `105` keystream/ks (generator "looks like Chaocipher" additive streams; `-ksvariant`):
+  transcendental (exhaustive pi/e offsets; FINDING: the generator's embedded e digits are CORRUPT
+  from digit 158 -- `-transdigits` loads its strings), lcg (crib-driven (a, x1, x2) enumeration, m =
+  1e4 seconds; 1e6 / blind = limitation), lagfib (the larger lag = primer length, so the plaintext
+  follows from its first L letters: exhaustive for L <= 5, crib for 8/13; beams fail -- primer sums
+  tie, the text start is too short to rank), rule30 (keyword dictionary x 501 starts, one CA
+  evolution per keyword; prefix screens need 60 letters / top 512, not 24 / 64).
+- `106` deckstream/solitaire/mirdek (generator: Solitaire + 18 one-rule variants via a port of its
+  solMachine, deck successor, Mirdek +/- IV, RC4/Spritz on 26 letters; `-deckvariant`): needle keys,
+  so a threaded DICTIONARY attack -- `-keywordfile` (else the dictionary) words, `-deckpairs` adds
+  every two-word concatenation (6..10 letters each: the generator's own passphrase shape). The keyed
+  deck / Mirdek piles after the first word are CACHED; a crib prefix is an exact early-exit filter
+  (2-word Solitaire GARDENWINDOW recovered from 3.3e8 candidates in ~4 min / 16 threads); blind =
+  60-letter monogram screen (top 512) + full n-gram. `-deckpass` decrypts a known key.
+- `107` wheel/rotor/kryha/lc4 (generator small machines; `-wheelvariant`): single_rotor (the start is
+  absorbed into the wiring -> one free 26-perm, an Aristocrat over a position-shifted alphabet;
+  100% blind @160), kryha (needs `-kryhasteps`; Quagmire-IV-like outer keyed ring + free inner disk
+  with the y-IoC decoupling reward; CHARACTERISED ~15-20% @160-200 -- the y-IoC alone OVERFITS a
+  free permutation, IoC ~0.10 > English), lc4 (ElsieFour known-key decrypt, `-lc4state -lc4nonce`;
+  pinned to Kaminsky's published vector).
+- `108` rotormachine/typex/m209/sigaba (generator machines; `-rmvariant`, keys via `-machinekey`
+  name=value files using the generator's field names): known-key decrypts for all three; Typex
+  `-typexsearch` scans the 26^5 start positions (IoC screen + n-gram; ~25 s / 16 threads) -- the
+  generator randomises Typex WIRINGS, so ciphertext-only without them is out of reach; M-209
+  KNOWN PLAINTEXT: a crib gives each kick count mod 26; start positions absorb into pin rotations,
+  so anneal 131 pins + 27 bar lug types. FINDING: score a GRADED kick error (nearer of k, k+26),
+  not 0/1 matches -- 30% -> 100% at a 100-letter crib (60 letters: ~30%, characterised). SIGABA:
+  known key only.
+- `109` k4like/k4l (generator "K4-like" schemes, `-k4variant <id>` or `-type k4l_<id>`; all 41):
+  one PIPELINE model over the generator's layer library (grid autokeys ct/pt/two-way/two-row,
+  repeating keys, row steps, routes, columnar / column write, 2x13 fractionation, vertical-pair
+  Hill + Slidefair, interrupted key, MTF/MTB, per-column MTF), each layer's key packed in the state,
+  one layer perturbed per move. Grid width W (5..9, `-gridwidth`), tableau rules (Var == Vig under a
+  free key letter, except autokeys) and free routes / interrupting letters are CONFIGS (routes and
+  ct-watched letters screened). KEY IDEAS: (1) DERIVED keys -- a repeating key is column-separable
+  when every inner layer maps column r to column r, so 26 constant-key inner decrypts give every
+  column's candidates and a monogram argmax sets it (generalised optimal cycleword); a pt-autokey
+  primer joins it (676-pair joint per column); a vertical-pair Hill derives row by row; an
+  interrupted key per key-position class. Monogram fit overfits short columns, so letter moves on a
+  joint-derived (or MTF-mode) key are n-gram evaluated without re-deriving; single ones are frozen. (2) MTF/MTB innermost = TWO STAGES:
+  the MTF output is start-list independent with a skewed index distribution (measured tables), so
+  the outer layers are scored by index likelihood + the straight-list image's IoC, then the image
+  is a Patristocrat (the type-101 finding). (3) `-k4alphs KRYPTOS,PALIMPSEST,...`: free keyed
+  alphabets range over a candidate list -- a free keyed alphabet inside an autokey has a weak
+  gradient (one alphabet alone needed ~64x100k restarts), so two-free-alphabet pipelines are
+  characterised. `-machinekey` pins any of the generator's own fields (partial keys; all pinned =
+  decrypt; the report prints the key in that format). Themed keys @200 + `-k4alphs`: 73/82 cases
+  >=95% (the rest: column-WRITE chunk order identified only by ~W junctions; ct-autokey primer row
+  ~96-98%).
+  Themed @97 (K4 length) + `-k4alphs`: 49/82. Unthemed (dictionary keyed alphabets) @200 with no
+  list: 33/82 -- mostly the <=1-keyed-alphabet schemes; two free keyed alphabets is the limit.
+  Excluded from `-type all`. See [[k4like-cipher]].
+- `110` handcode (generator collection hand systems; `-hcvariant` or `-type alberti|twolinepair|
+  dummygroups|bookcipher`; reads the -cipher FILE itself -- Alberti is CASE-significant):
+  ALBERTI p = inner.indexOf(c) + cap - index; folding the index into the ring leaves one free
+  26-permutation over KNOWN per-letter shifts (the capitals) -> an n-gram swap anneal (100% blind
+  @160; the report recovers the keyed inner ring + index letter as the rotation that looks most like
+  a keyword + ascending tail). TWO-LINE PAIR is keyless (exact decode). DUMMY GROUPS: exhaustive
+  removal of up to `-dummymax` (3) groups, mean n-gram minus a 0.05/group parsimony penalty (the
+  generator's filler has English letter frequencies, so ~60-letter texts are not identifiable;
+  ~160 are); `-dummypositions` pins. BOOK CIPHER: known book (`-bookfile`) decode.
 - `86` keyphrase/key-phrase/kp (ACA): a 26-letter key phrase IS the cipher alphabet matched to
   straight a..z; the phrase repeats letters so decode is many-to-one (ambiguous) → a partition of
   a..z among the observed ct letters + an inner beam-Viterbi. · `87` affine/af: monoalphabetic
@@ -467,6 +616,46 @@ except homophonic-with-no-`-delimiter` this is byte-identical to the historical 
 `-delimiter <char>`) it tokenizes into a `SymbolTable` and emits one symbol id per
 position, so a ciphertext alphabet larger than A..Z works. Default delimiter: auto (comma
 if the homophonic input has one, else per-char).
+
+## Cipher-generator ports (David Oranchak's doranchak/kryptos cipher-generator)
+
+Types 98+ port the classical types of David Oranchak's offline generator, one parameterised
+family per type code with the variant chosen by a flag. The generator's JS is NOT in the repo: it
+lives in the experiments workspace at `~/Documents/Research/post_phd_research/kryptos/solver/
+cg_oracle/` with `gen.js` (`node gen.js list`, `node gen.js <id> enc '<key-json>' <PT>`) and
+`corpus.js` (excerpts of its public-domain corpora). Every ported primitive is pinned byte-for-
+byte to it by KAT vectors in `tests/test_<fam>.c` (use explicit keys: the generator's random
+keywords come from a raw word list). Expensive blind families are excluded from `-type all`
+(`type_in_all_sweep` in colossus.c).
+
+Coverage (generator family -> colossus):
+
+| Generator types | Colossus |
+|---|---|
+| Vigenere/Beaufort/Variant/Porta/Gronsfeld/Quagmire I-IV/autokeys/progressive/interrupted/Gromark/Nicodemus/Condi, Playfair family, Bifid/Trifid/Hill/ADFGVX/..., ACA transpositions, Enigma, Chaocipher, Running Key, Baconian, ... | pre-existing types 0-97 |
+| Caesar, Atbash / Keyword substitution / Keyed Gronsfeld | `affine` / `patristocrat` / `q3` (aliases) |
+| Position-offset polyalphabetics (14 `poff_*`) | `98 posoffset` |
+| Running Key I-IV; Running Key + transposition | `90 running-key -rkquag 1..4`; `99 rktrans` |
+| Keyless transpositions (skip, reverse, pair swap, faro, Josephus, routes, scytale, Z340 knight, K3 inscription, reversed words, per-word columnar, null every n-th) | `100 transkeyless` |
+| Move-to-Front / Move-to-Back | `101 mtf` |
+| Dynamic Substitution (Ritter) | `102 dynsub` |
+| Progressive Caesar, Fibonacci shift, word-length Caesar, delta, neighbour sum, parity, beat, progressive step, seeded noise | `103 stepkey` |
+| Chaocipher family (26 incl. Byrne) | `104 chaovariant` |
+| pi/e digits, LCG, lagged Fibonacci, Rule 30 | `105 keystream` |
+| Solitaire + 18 variants, deck successor, Mirdek +/- IV, RC4/Spritz-26 | `106 deckstream` |
+| Single rotor (Hebern), Kryha, LC4/ElsieFour | `107 wheel` |
+| Typex, M-209, SIGABA | `108 rotormachine` |
+| The 41 K4-like layered schemes | `109 k4like` |
+| Alberti disk, Two-Line Pair, dummy groups, book cipher | `110 handcode` |
+| Polybius / tap code / vowel cipher / Spanish strip / syllable substitution | `homophonic -tokenwidth 2` / `-delimiter ' '` |
+| Z340-style (homophonic + knight-move) | `homophonic -pretrans knight:9,17,1,2 -tokenwidth 2` |
+
+Not ported: pure encodings (Base64, ASCII/hex/binary, A1Z26, Morse/Braille/semaphore,
+keyboard/phone codes, Roman numerals), modern crypto (AES, RSA, hashes, XOR), glyph/visual
+transcriptions and Brainfuck -- out of scope by decision. DEFERRED: Homophonic Playfair (glyph-token
+6x6-8x8 squares on top of Playfair's ~600-letter blind floor), the RS44 raster grille, the
+nomenclator / one-part code / Greek-lettered book cipher (codebook or known-book systems; an unknown
+book is a homophonic substitution over the code numbers -> `-type homophonic -delimiter ','`).
 
 ## Cross-cutting design patterns
 
@@ -707,6 +896,15 @@ paired).
   loops on `fscanf(...) == 2`. (`bug3_ngram_load.sh`)
 - A path longer than `MAX_FILENAME_LEN` overflowed the fixed `char[]` in `ColossusConfig`
   (unbounded `strcpy`), SIGILL; limit raised to 4096. (`bug4_long_path.sh`)
+- Spaced/punctuated ciphertext through the Quagmire family: `quagmire_decrypt/encrypt` (Quagmire
+  I-IV, Vigenere) read `ct_inverse[sentinel]` out of bounds and wrote garbage into sentinel
+  cells; `quagtrans` segfaulted (sentinels also indexed its period-IoC and the standalone
+  `derive_optimal_cycleword` histograms). Sentinels now pass through; the cycleword still
+  advances over them (key aligned to cipher POSITIONS, matching `engine_build_hist`). All-letter
+  input bit-identical. (`bug5_quagtrans_spaces.sh`, `bug6_quagmire_spaces.sh`)
+  STILL OPEN: Beaufort, Porta, Gronsfeld and the Beaufort/Porta autokeys don't read out of
+  bounds but map sentinels to letters (spaces come out as letters); the Quagmire/Vigenere
+  autokeys index `ct_inverse` with sentinels (`autokey.c:111`).
 - `int_pow` did a final `base *= base` after accumulating; `int_pow(26,4)` overflowed
   signed int (benign at -O0, exploitable at -O3). Now skips the unused final squaring.
 

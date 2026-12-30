@@ -370,7 +370,19 @@ int decode_cipher(const char *text, const ColossusConfig *cfg, int indices[], Sy
     tab->n = 0;
     tab->delimiter = delim;
 
-    if (delim == 0) {
+    if (delim == 0 && cfg->token_width > 1) {
+        // -tokenwidth W: consecutive non-whitespace characters grouped W at a time (2-digit codes).
+        char tok[MAX_TOKEN_LEN];
+        int t = 0, W = cfg->token_width < MAX_TOKEN_LEN - 1 ? cfg->token_width : MAX_TOKEN_LEN - 1;
+        for (int i = 0; text[i] != '\0'; i++) {
+            unsigned char c = (unsigned char) text[i];
+            if (isspace(c)) continue;
+            tok[t++] = (char) c;
+            if (t == W) { tok[t] = '\0'; indices[n++] = symbol_intern(tab, tok); t = 0; }
+        }
+        if (t > 0) { tok[t] = '\0'; indices[n++] = symbol_intern(tab, tok); }
+        tab->delimiter = ' ';
+    } else if (delim == 0) {
         // One symbol per non-whitespace character.
         for (int i = 0; text[i] != '\0'; i++) {
             unsigned char c = (unsigned char) text[i];
@@ -472,6 +484,30 @@ bool file_exists(const char *filename) {
     if (file) {
         fclose(file);
         return true;
+    }
+    return false;
+}
+
+
+
+// Resolve a DATA file (n-gram table, dictionary) in place. A path that is absolute
+// or exists relative to cwd is left untouched (so cwd always wins, bit-identically);
+// otherwise try $COLOSSUS_DATA/<path>, then the install data dir COLOSSUS_DATADIR
+// (set by the makefile, `make install-data` populates it). Lets an installed
+// `colossus` run from any directory with `-ngramfile ngram_data/english/...`.
+// Returns true if the path (possibly rewritten) now names an existing file.
+bool resolve_data_path(char *path, size_t n) {
+    if (path[0] == '\0' || path[0] == '/' || file_exists(path)) return file_exists(path);
+    const char *dirs[2] = { getenv("COLOSSUS_DATA"), COLOSSUS_DATADIR };
+    char candidate[MAX_FILENAME_LEN];
+    for (int d = 0; d < 2; d++) {
+        if (dirs[d] == NULL || dirs[d][0] == '\0') continue;
+        int len = snprintf(candidate, sizeof(candidate), "%s/%s", dirs[d], path);
+        if (len < 0 || (size_t) len >= sizeof(candidate) || (size_t) len >= n) continue;
+        if (file_exists(candidate)) {
+            strcpy(path, candidate);
+            return true;
+        }
     }
     return false;
 }

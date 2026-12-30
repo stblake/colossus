@@ -19,7 +19,7 @@ CC=gcc-16 -Wall -Werror -O3 -funroll-loops -pthread
 # (#include "foo.h"), so the compiler finds every header via these -I paths
 # regardless of which subdirectory it lives in.
 SRC=src
-INCLUDES=-I$(SRC)/core -I$(SRC)/polyalphabetic -I$(SRC)/transposition -I$(SRC)/polygraphic -I$(SRC)/substitution -I$(SRC)/machine
+INCLUDES=-I$(SRC)/core -I$(SRC)/polyalphabetic -I$(SRC)/transposition -I$(SRC)/polygraphic -I$(SRC)/substitution -I$(SRC)/machine -I$(SRC)/stream
 
 # Install location for `make install`. The binary goes in $(BINDIR), which is on
 # the default macOS/Linux PATH, so `colossus` is runnable from anywhere. Override
@@ -27,6 +27,10 @@ INCLUDES=-I$(SRC)/core -I$(SRC)/polyalphabetic -I$(SRC)/transposition -I$(SRC)/p
 # default /usr/local usually needs `sudo make install`.
 PREFIX=/usr/local
 BINDIR=$(PREFIX)/bin
+# Data dir (n-gram tables + default dictionary) for `make install-data`. The binary
+# falls back to it for relative -ngramfile/-dictionary paths not found in cwd (after
+# $COLOSSUS_DATA), so an installed colossus works from any experiment directory.
+DATADIR=$(PREFIX)/share/colossus
 
 CORE=$(SRC)/core
 POLY=$(SRC)/polyalphabetic
@@ -34,32 +38,41 @@ TRANS=$(SRC)/transposition
 GRAPH=$(SRC)/polygraphic
 SUBST=$(SRC)/substitution
 MACHINE=$(SRC)/machine
+STREAM=$(SRC)/stream
 
 # Cipher primitives (decrypt math, shared by the solvers and the unit tests).
-PRIMITIVES=$(CORE)/utils.c $(CORE)/parse.c $(CORE)/dict.c $(CORE)/spaces.c $(TRANS)/transpositions.c $(TRANS)/period_column.c $(TRANS)/pair_merge.c $(CORE)/perioc.c $(POLY)/quagmire.c $(POLY)/vigenere.c $(POLY)/gronsfeld.c $(POLY)/gromark.c $(POLY)/nicodemus.c $(POLY)/porta.c $(POLY)/beaufort.c $(POLY)/autokey.c $(CORE)/optimal_cycleword.c $(GRAPH)/playfair.c $(GRAPH)/bifid.c $(GRAPH)/trifid.c $(GRAPH)/hill.c $(GRAPH)/phillips.c $(GRAPH)/twosquare.c $(GRAPH)/foursquare.c $(GRAPH)/adfgvx.c $(GRAPH)/nihilist_sub.c $(GRAPH)/bazeries.c $(GRAPH)/portax.c $(POLY)/progkey.c $(GRAPH)/slidefair.c $(GRAPH)/seriated_playfair.c $(GRAPH)/digrafid.c $(GRAPH)/cm_bifid.c $(GRAPH)/twin_bifid.c $(GRAPH)/twin_trifid.c $(GRAPH)/trisquare.c $(POLY)/intkey.c $(POLY)/condi.c $(GRAPH)/fracmorse.c $(GRAPH)/pollux.c $(GRAPH)/morbit.c $(GRAPH)/straddling_checkerboard.c $(GRAPH)/monome_dinome.c $(GRAPH)/tridigital.c $(GRAPH)/checkerboard.c $(TRANS)/sequence_transposition.c $(GRAPH)/grandpre.c $(GRAPH)/syllabary.c $(SUBST)/ragbaby.c $(SUBST)/aristocrat.c $(SUBST)/keyphrase.c $(SUBST)/affine.c $(POLY)/running_key.c $(GRAPH)/baconian.c $(GRAPH)/compressocrat.c $(MACHINE)/enigma.c $(MACHINE)/chaocipher.c
+PRIMITIVES=$(CORE)/utils.c $(CORE)/parse.c $(CORE)/dict.c $(CORE)/spaces.c $(TRANS)/transpositions.c $(TRANS)/period_column.c $(TRANS)/pair_merge.c $(CORE)/perioc.c $(POLY)/quagmire.c $(POLY)/vigenere.c $(POLY)/gronsfeld.c $(POLY)/gromark.c $(POLY)/nicodemus.c $(POLY)/porta.c $(POLY)/beaufort.c $(POLY)/autokey.c $(CORE)/optimal_cycleword.c $(GRAPH)/playfair.c $(GRAPH)/bifid.c $(GRAPH)/trifid.c $(GRAPH)/hill.c $(GRAPH)/phillips.c $(GRAPH)/twosquare.c $(GRAPH)/foursquare.c $(GRAPH)/adfgvx.c $(GRAPH)/nihilist_sub.c $(GRAPH)/bazeries.c $(GRAPH)/portax.c $(POLY)/progkey.c $(GRAPH)/slidefair.c $(GRAPH)/seriated_playfair.c $(GRAPH)/digrafid.c $(GRAPH)/cm_bifid.c $(GRAPH)/twin_bifid.c $(GRAPH)/twin_trifid.c $(GRAPH)/trisquare.c $(POLY)/intkey.c $(POLY)/condi.c $(GRAPH)/fracmorse.c $(GRAPH)/pollux.c $(GRAPH)/morbit.c $(GRAPH)/straddling_checkerboard.c $(GRAPH)/monome_dinome.c $(GRAPH)/tridigital.c $(GRAPH)/checkerboard.c $(TRANS)/sequence_transposition.c $(GRAPH)/grandpre.c $(GRAPH)/syllabary.c $(SUBST)/ragbaby.c $(SUBST)/aristocrat.c $(SUBST)/keyphrase.c $(SUBST)/affine.c $(POLY)/running_key.c $(GRAPH)/baconian.c $(GRAPH)/compressocrat.c $(MACHINE)/enigma.c $(MACHINE)/chaocipher.c $(CORE)/keyed_alpha.c $(POLY)/posoffset.c $(TRANS)/keyless_trans.c $(SUBST)/mtf.c $(SUBST)/dynsub.c $(POLY)/stepkey.c $(MACHINE)/chaomachine.c $(STREAM)/keystream.c $(STREAM)/deckstream.c $(MACHINE)/wheel.c $(MACHINE)/rotormachine.c $(POLY)/k4like.c $(SUBST)/handcode.c
 
 # Cipher-agnostic core + per-cipher-type solver modules (split out of colossus.c).
-SOLVERS=$(CORE)/engine.c $(CORE)/scoring.c $(TRANS)/trans_common.c $(POLY)/polyalpha_solver.c $(POLY)/gromark_solver.c $(POLY)/nicodemus_solver.c $(TRANS)/transmatrix_solver.c $(TRANS)/permutation_solver.c $(TRANS)/columnar_solver.c $(TRANS)/columnar_track_solver.c $(TRANS)/route_chain_solver.c $(TRANS)/tile_solver.c $(TRANS)/period_column_solver.c $(TRANS)/period_column_space_solver.c $(TRANS)/pair_merge_solver.c $(TRANS)/double_transposition_solver.c $(TRANS)/railfence_solver.c $(TRANS)/route_solver.c $(TRANS)/amsco_solver.c $(TRANS)/myszkowski_solver.c $(TRANS)/redefence_solver.c $(TRANS)/cadenus_solver.c $(TRANS)/nihilist_solver.c $(TRANS)/swagman_solver.c $(TRANS)/grille_solver.c $(SUBST)/indep_solver.c $(SUBST)/homophonic_solver.c $(GRAPH)/playfair_solver.c $(GRAPH)/bifid_solver.c $(GRAPH)/trifid_solver.c $(GRAPH)/hill_solver.c $(GRAPH)/phillips_solver.c $(GRAPH)/twosquare_solver.c $(GRAPH)/foursquare_solver.c $(GRAPH)/adfgvx_solver.c $(GRAPH)/nihilist_sub_solver.c $(GRAPH)/bazeries_solver.c $(GRAPH)/portax_solver.c $(POLY)/progkey_solver.c $(GRAPH)/slidefair_solver.c $(GRAPH)/seriated_playfair_solver.c $(GRAPH)/digrafid_solver.c $(GRAPH)/cm_bifid_solver.c $(GRAPH)/twin_bifid_solver.c $(GRAPH)/twin_trifid_solver.c $(GRAPH)/trisquare_solver.c $(POLY)/intkey_solver.c $(POLY)/condi_solver.c $(GRAPH)/fracmorse_solver.c $(GRAPH)/pollux_solver.c $(GRAPH)/morbit_solver.c $(GRAPH)/straddling_checkerboard_solver.c $(GRAPH)/monome_dinome_solver.c $(GRAPH)/tridigital_solver.c $(GRAPH)/checkerboard_solver.c $(TRANS)/sequence_transposition_solver.c $(GRAPH)/grandpre_solver.c $(GRAPH)/syllabary_solver.c $(SUBST)/ragbaby_solver.c $(SUBST)/aristocrat_solver.c $(SUBST)/keyphrase_solver.c $(SUBST)/affine_solver.c $(POLY)/layered_solver.c $(GRAPH)/hill_quag_solver.c $(POLY)/running_key_solver.c $(GRAPH)/baconian_solver.c $(GRAPH)/compressocrat_solver.c $(MACHINE)/enigma_solver.c $(MACHINE)/enigma_bombe.c $(MACHINE)/chaocipher_solver.c
+SOLVERS=$(CORE)/engine.c $(CORE)/scoring.c $(TRANS)/trans_common.c $(POLY)/polyalpha_solver.c $(POLY)/gromark_solver.c $(POLY)/nicodemus_solver.c $(TRANS)/transmatrix_solver.c $(TRANS)/permutation_solver.c $(TRANS)/columnar_solver.c $(TRANS)/columnar_track_solver.c $(TRANS)/route_chain_solver.c $(TRANS)/tile_solver.c $(TRANS)/period_column_solver.c $(TRANS)/period_column_space_solver.c $(TRANS)/pair_merge_solver.c $(TRANS)/double_transposition_solver.c $(TRANS)/railfence_solver.c $(TRANS)/route_solver.c $(TRANS)/amsco_solver.c $(TRANS)/myszkowski_solver.c $(TRANS)/redefence_solver.c $(TRANS)/cadenus_solver.c $(TRANS)/nihilist_solver.c $(TRANS)/swagman_solver.c $(TRANS)/grille_solver.c $(SUBST)/indep_solver.c $(SUBST)/homophonic_solver.c $(GRAPH)/playfair_solver.c $(GRAPH)/bifid_solver.c $(GRAPH)/trifid_solver.c $(GRAPH)/hill_solver.c $(GRAPH)/phillips_solver.c $(GRAPH)/twosquare_solver.c $(GRAPH)/foursquare_solver.c $(GRAPH)/adfgvx_solver.c $(GRAPH)/nihilist_sub_solver.c $(GRAPH)/bazeries_solver.c $(GRAPH)/portax_solver.c $(POLY)/progkey_solver.c $(GRAPH)/slidefair_solver.c $(GRAPH)/seriated_playfair_solver.c $(GRAPH)/digrafid_solver.c $(GRAPH)/cm_bifid_solver.c $(GRAPH)/twin_bifid_solver.c $(GRAPH)/twin_trifid_solver.c $(GRAPH)/trisquare_solver.c $(POLY)/intkey_solver.c $(POLY)/condi_solver.c $(GRAPH)/fracmorse_solver.c $(GRAPH)/pollux_solver.c $(GRAPH)/morbit_solver.c $(GRAPH)/straddling_checkerboard_solver.c $(GRAPH)/monome_dinome_solver.c $(GRAPH)/tridigital_solver.c $(GRAPH)/checkerboard_solver.c $(TRANS)/sequence_transposition_solver.c $(GRAPH)/grandpre_solver.c $(GRAPH)/syllabary_solver.c $(SUBST)/ragbaby_solver.c $(SUBST)/aristocrat_solver.c $(SUBST)/keyphrase_solver.c $(SUBST)/affine_solver.c $(POLY)/layered_solver.c $(GRAPH)/hill_quag_solver.c $(POLY)/running_key_solver.c $(GRAPH)/baconian_solver.c $(GRAPH)/compressocrat_solver.c $(MACHINE)/enigma_solver.c $(MACHINE)/enigma_bombe.c $(MACHINE)/chaocipher_solver.c $(POLY)/posoffset_solver.c $(POLY)/rktrans_solver.c $(TRANS)/transkeyless_solver.c $(SUBST)/mtf_solver.c $(SUBST)/dynsub_solver.c $(POLY)/stepkey_solver.c $(MACHINE)/chaovariant_solver.c $(STREAM)/keystream_solver.c $(STREAM)/deckstream_solver.c $(MACHINE)/wheel_solver.c $(MACHINE)/rotormachine_solver.c $(POLY)/k4like_solver.c $(SUBST)/handcode_solver.c
 
 # The full solver translation-unit set (everything but the test harnesses).
 SOLVER_SRC=$(PRIMITIVES) $(SOLVERS) $(CORE)/colossus.c
 
 all:
-	$(CC) $(INCLUDES) $(SOLVER_SRC) -o colossus
-	cp colossus ..
-	cp colossus ../quagmire
+	$(CC) $(INCLUDES) -DCOLOSSUS_DATADIR=\"$(DATADIR)\" $(SOLVER_SRC) -o colossus
 
 # Install the built binary somewhere on PATH so `colossus` runs from any directory.
 # Builds first, then copies ./colossus into $(BINDIR). Use `sudo make install` for the
 # default /usr/local, or point PREFIX at a user-writable dir (e.g. PREFIX=$HOME/.local).
-# NOTE: colossus loads its n-gram table, dictionary, and ciphertext from the CURRENT
-# directory, so pass absolute paths to -ngramfile/-cipher/etc. when running from elsewhere.
+# NOTE: ciphertext/crib files resolve against the CURRENT directory; relative n-gram and
+# dictionary paths fall back to $COLOSSUS_DATA, then $(DATADIR) (see install-data).
 install: all
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 755 colossus $(DESTDIR)$(BINDIR)/colossus
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/colossus
+
+# Install the n-gram tables + default dictionary into $(DATADIR) (~7 GB; separate from
+# `install` so a binary-only reinstall stays fast). rsync only copies what changed.
+install-data:
+	install -d $(DESTDIR)$(DATADIR)
+	rsync -a --exclude .DS_Store ngram_data $(DESTDIR)$(DATADIR)/
+	install -m 644 OxfordEnglishWords.txt $(DESTDIR)$(DATADIR)/OxfordEnglishWords.txt
+
+uninstall-data:
+	rm -rf $(DESTDIR)$(DATADIR)
 
 # Fast unit tests of the primitives (sub-second). Add -lm on Linux.
 #   test_transpositions   : the transposition primitives (transpositions.c)
@@ -123,6 +136,30 @@ test:
 	./tests/test_cm_bifid
 	$(CC) $(INCLUDES) tests/test_pair_merge.c $(CORE)/utils.c $(TRANS)/pair_merge.c -o tests/test_pair_merge
 	./tests/test_pair_merge
+	$(CC) $(INCLUDES) tests/test_posoffset.c $(CORE)/utils.c $(CORE)/keyed_alpha.c $(POLY)/posoffset.c -o tests/test_posoffset
+	./tests/test_posoffset
+	$(CC) $(INCLUDES) tests/test_keyless_trans.c $(CORE)/utils.c $(TRANS)/keyless_trans.c -o tests/test_keyless_trans
+	./tests/test_keyless_trans
+	$(CC) $(INCLUDES) tests/test_mtf.c $(CORE)/utils.c $(SUBST)/mtf.c -o tests/test_mtf
+	./tests/test_mtf
+	$(CC) $(INCLUDES) tests/test_dynsub.c $(CORE)/utils.c $(SUBST)/dynsub.c -o tests/test_dynsub
+	./tests/test_dynsub
+	$(CC) $(INCLUDES) tests/test_stepkey.c $(CORE)/utils.c $(POLY)/stepkey.c -o tests/test_stepkey
+	./tests/test_stepkey
+	$(CC) $(INCLUDES) tests/test_chaomachine.c $(CORE)/utils.c $(MACHINE)/chaomachine.c $(MACHINE)/chaocipher.c -o tests/test_chaomachine
+	./tests/test_chaomachine
+	$(CC) $(INCLUDES) tests/test_keystream.c $(CORE)/utils.c $(STREAM)/keystream.c -o tests/test_keystream
+	./tests/test_keystream
+	$(CC) $(INCLUDES) tests/test_deckstream.c $(CORE)/utils.c $(STREAM)/deckstream.c -o tests/test_deckstream
+	./tests/test_deckstream
+	$(CC) $(INCLUDES) tests/test_wheel.c $(CORE)/utils.c $(MACHINE)/wheel.c -o tests/test_wheel
+	./tests/test_wheel
+	$(CC) $(INCLUDES) tests/test_rotormachine.c $(CORE)/utils.c $(MACHINE)/rotormachine.c -o tests/test_rotormachine
+	./tests/test_rotormachine
+	$(CC) $(INCLUDES) tests/test_k4like.c $(CORE)/utils.c $(POLY)/k4like.c $(SUBST)/mtf.c -o tests/test_k4like
+	./tests/test_k4like
+	$(CC) $(INCLUDES) tests/test_handcode.c $(CORE)/utils.c $(CORE)/keyed_alpha.c $(SUBST)/handcode.c -o tests/test_handcode
+	./tests/test_handcode
 	$(CC) $(INCLUDES) tests/test_twin_bifid.c $(CORE)/utils.c $(GRAPH)/twin_bifid.c $(GRAPH)/bifid.c -o tests/test_twin_bifid
 	./tests/test_twin_bifid
 	$(CC) $(INCLUDES) tests/test_twin_trifid.c $(CORE)/utils.c $(GRAPH)/twin_trifid.c $(GRAPH)/trifid.c -o tests/test_twin_trifid
@@ -210,6 +247,30 @@ testopt:
 	./tests/test_portax_solver
 	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_progkey_solver.c $(SOLVER_SRC) -o tests/test_progkey_solver
 	./tests/test_progkey_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_posoffset_solver.c $(SOLVER_SRC) -o tests/test_posoffset_solver
+	./tests/test_posoffset_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_rktrans_solver.c $(SOLVER_SRC) -o tests/test_rktrans_solver
+	./tests/test_rktrans_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_transkeyless_solver.c $(SOLVER_SRC) -o tests/test_transkeyless_solver
+	./tests/test_transkeyless_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_dynsub_solver.c $(SOLVER_SRC) -o tests/test_dynsub_solver
+	./tests/test_dynsub_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_stepkey_solver.c $(SOLVER_SRC) -o tests/test_stepkey_solver
+	./tests/test_stepkey_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_chaovariant_solver.c $(SOLVER_SRC) -o tests/test_chaovariant_solver
+	./tests/test_chaovariant_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_keystream_solver.c $(SOLVER_SRC) -o tests/test_keystream_solver
+	./tests/test_keystream_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_deckstream_solver.c $(SOLVER_SRC) -o tests/test_deckstream_solver
+	./tests/test_deckstream_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_wheel_solver.c $(SOLVER_SRC) -o tests/test_wheel_solver
+	./tests/test_wheel_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_rotormachine_solver.c $(SOLVER_SRC) -o tests/test_rotormachine_solver
+	./tests/test_rotormachine_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_k4like_solver.c $(SOLVER_SRC) -o tests/test_k4like_solver
+	./tests/test_k4like_solver
+	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_handcode_solver.c $(SOLVER_SRC) -o tests/test_handcode_solver
+	./tests/test_handcode_solver
 	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_intkey_solver.c $(SOLVER_SRC) -o tests/test_intkey_solver
 	./tests/test_intkey_solver
 	$(CC) $(INCLUDES) -DCOLOSSUS_NO_MAIN tests/test_condi_solver.c $(SOLVER_SRC) -o tests/test_condi_solver
@@ -509,4 +570,4 @@ chaocipher_gen:
 	$(CC) $(INCLUDES) tools/chaocipher_gen.c $(MACHINE)/chaocipher.c $(CORE)/utils.c -o tools/chaocipher_gen
 
 clean:
-	rm -f colossus tests/test_transpositions tests/test_ciphers tests/test_optimal_cycleword tests/test_held_karp tests/test_solver tests/test_playfair tests/test_playfair_solver tests/test_bifid tests/test_bifid_solver tests/test_trifid tests/test_trifid_solver tests/test_hill tests/test_hill_solver tests/test_gronsfeld tests/test_gronsfeld_solver tests/test_phillips tests/test_phillips_solver tests/test_twosquare tests/test_twosquare_solver tests/test_foursquare tests/test_foursquare_solver tests/test_adfgvx tests/test_adfgvx_solver tests/test_nihilist_sub tests/test_nihilist_sub_solver tests/test_gromark tests/test_gromark_solver tests/test_nicodemus tests/test_nicodemus_solver tests/test_bazeries tests/test_bazeries_solver tests/test_portax tests/test_portax_solver tests/test_progkey tests/test_progkey_solver tests/test_slidefair tests/test_slidefair_solver tests/test_seriated_playfair tests/test_seriated_playfair_solver tests/test_digrafid tests/test_digrafid_solver tests/test_cm_bifid tests/test_cm_bifid_solver tests/test_twin_bifid tests/test_twin_bifid_solver tests/test_twin_trifid tests/test_twin_trifid_solver tests/test_trisquare tests/test_trisquare_solver tests/test_intkey tests/test_intkey_solver tests/test_condi tests/test_condi_solver tests/test_fracmorse tests/test_fracmorse_solver tests/test_period_column tests/test_period_column_solver tests/test_period_column_space_solver tests/test_pair_merge tests/test_pair_merge_solver tests/test_double_transposition tests/test_double_transposition_solver tests/test_pollux tests/test_pollux_solver tests/test_morbit tests/test_morbit_solver tests/test_straddling_checkerboard tests/test_straddling_checkerboard_solver tests/test_monome_dinome tests/test_monome_dinome_solver tests/test_tridigital tests/test_tridigital_solver tests/test_checkerboard tests/test_checkerboard_solver tests/test_ragbaby tests/test_ragbaby_solver tests/test_aristocrat tests/test_aristocrat_solver tests/test_sequence_transposition tests/test_sequence_transposition_solver tests/test_grandpre tests/test_grandpre_solver tests/test_syllabary tests/test_syllabary_solver tests/test_keyphrase tests/test_keyphrase_solver tests/test_affine tests/test_affine_solver tests/test_running_key tests/test_running_key_solver tests/test_baconian tests/test_baconian_solver tests/test_compressocrat tests/test_compressocrat_solver tests/test_enigma tests/test_enigma_solver tests/test_chaocipher tests/test_chaocipher_solver tools/enigma_gen tools/chaocipher_gen tools/running_key_gen tools/baconian_gen tools/compressocrat_gen tools/sequence_transposition_gen tools/grandpre_gen tools/syllabary_gen tools/keyphrase_gen tools/affine_gen tools/ragbaby_gen tools/aristocrat_gen tools/monome_dinome_gen tools/tridigital_gen tools/checkerboard_gen tools/straddling_checkerboard_gen tools/period_column_gen tools/pair_merge_gen tools/double_transposition_gen tools/pollux_gen tools/morbit_gen tools/fracmorse_gen tools/trisquare_gen tools/intkey_gen tools/condi_gen tools/homophonic_gen tools/digrafid_gen tools/cm_bifid_gen tools/twin_bifid_gen tools/twin_trifid_gen tools/seriated_playfair_gen tools/slidefair_gen tools/progkey_gen tools/portax_gen tools/bazeries_gen tools/nihilist_sub_gen tools/playfair_gen tools/bifid_gen tools/trifid_gen tools/hill_gen tools/gronsfeld_gen tools/phillips_gen tools/twosquare_gen tools/foursquare_gen tools/adfgvx_gen tools/gromark_gen tools/nicodemus_gen
+	rm -f colossus tests/test_handcode tests/test_handcode_solver tests/test_k4like tests/test_k4like_solver tests/test_rotormachine tests/test_rotormachine_solver tests/test_wheel tests/test_wheel_solver tests/test_deckstream tests/test_deckstream_solver tests/test_keystream tests/test_keystream_solver tests/test_chaomachine tests/test_chaovariant_solver tests/test_stepkey tests/test_stepkey_solver tests/test_dynsub tests/test_dynsub_solver tests/test_mtf tests/test_keyless_trans tests/test_transkeyless_solver tests/test_posoffset tests/test_posoffset_solver tests/test_rktrans_solver tests/test_transpositions tests/test_ciphers tests/test_optimal_cycleword tests/test_held_karp tests/test_solver tests/test_playfair tests/test_playfair_solver tests/test_bifid tests/test_bifid_solver tests/test_trifid tests/test_trifid_solver tests/test_hill tests/test_hill_solver tests/test_gronsfeld tests/test_gronsfeld_solver tests/test_phillips tests/test_phillips_solver tests/test_twosquare tests/test_twosquare_solver tests/test_foursquare tests/test_foursquare_solver tests/test_adfgvx tests/test_adfgvx_solver tests/test_nihilist_sub tests/test_nihilist_sub_solver tests/test_gromark tests/test_gromark_solver tests/test_nicodemus tests/test_nicodemus_solver tests/test_bazeries tests/test_bazeries_solver tests/test_portax tests/test_portax_solver tests/test_progkey tests/test_progkey_solver tests/test_slidefair tests/test_slidefair_solver tests/test_seriated_playfair tests/test_seriated_playfair_solver tests/test_digrafid tests/test_digrafid_solver tests/test_cm_bifid tests/test_cm_bifid_solver tests/test_twin_bifid tests/test_twin_bifid_solver tests/test_twin_trifid tests/test_twin_trifid_solver tests/test_trisquare tests/test_trisquare_solver tests/test_intkey tests/test_intkey_solver tests/test_condi tests/test_condi_solver tests/test_fracmorse tests/test_fracmorse_solver tests/test_period_column tests/test_period_column_solver tests/test_period_column_space_solver tests/test_pair_merge tests/test_pair_merge_solver tests/test_double_transposition tests/test_double_transposition_solver tests/test_pollux tests/test_pollux_solver tests/test_morbit tests/test_morbit_solver tests/test_straddling_checkerboard tests/test_straddling_checkerboard_solver tests/test_monome_dinome tests/test_monome_dinome_solver tests/test_tridigital tests/test_tridigital_solver tests/test_checkerboard tests/test_checkerboard_solver tests/test_ragbaby tests/test_ragbaby_solver tests/test_aristocrat tests/test_aristocrat_solver tests/test_sequence_transposition tests/test_sequence_transposition_solver tests/test_grandpre tests/test_grandpre_solver tests/test_syllabary tests/test_syllabary_solver tests/test_keyphrase tests/test_keyphrase_solver tests/test_affine tests/test_affine_solver tests/test_running_key tests/test_running_key_solver tests/test_baconian tests/test_baconian_solver tests/test_compressocrat tests/test_compressocrat_solver tests/test_enigma tests/test_enigma_solver tests/test_chaocipher tests/test_chaocipher_solver tools/enigma_gen tools/chaocipher_gen tools/running_key_gen tools/baconian_gen tools/compressocrat_gen tools/sequence_transposition_gen tools/grandpre_gen tools/syllabary_gen tools/keyphrase_gen tools/affine_gen tools/ragbaby_gen tools/aristocrat_gen tools/monome_dinome_gen tools/tridigital_gen tools/checkerboard_gen tools/straddling_checkerboard_gen tools/period_column_gen tools/pair_merge_gen tools/double_transposition_gen tools/pollux_gen tools/morbit_gen tools/fracmorse_gen tools/trisquare_gen tools/intkey_gen tools/condi_gen tools/homophonic_gen tools/digrafid_gen tools/cm_bifid_gen tools/twin_bifid_gen tools/twin_trifid_gen tools/seriated_playfair_gen tools/slidefair_gen tools/progkey_gen tools/portax_gen tools/bazeries_gen tools/nihilist_sub_gen tools/playfair_gen tools/bifid_gen tools/trifid_gen tools/hill_gen tools/gronsfeld_gen tools/phillips_gen tools/twosquare_gen tools/foursquare_gen tools/adfgvx_gen tools/gromark_gen tools/nicodemus_gen

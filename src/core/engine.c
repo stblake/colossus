@@ -1203,6 +1203,92 @@ static const SearchDefaults g_search_defaults[] = {
     // starting-alphabet swap cascades the whole decrypt), so no schedule reliably solves it.
     // A moderate warm-restart swap climb on the mean log-prob scale, kept modest so a blind
     // attempt does not burn CPU on a needle. Tuned against test_chaocipher_solver.
+    // Position-offset polyalphabetics (cipher-generator family). Many (scheme, P, offset) configs;
+    // a straight scheme is mostly solved by the offset-aware per-column derivation at seed and a
+    // keyed scheme anneals only its alphabets (shifts re-derived per move), so each config gets a
+    // lean budget at the -optimalcycle temperature scale. Tuned in tests/test_posoffset_solver.c.
+    // Running key + columnar transposition (known key): a column-order permutation anneal per
+    // (family, K, order) config -- small K, sharp n-gram (a wrong order garbles every letter).
+    // Tuned in tests/test_rktrans_solver.c.
+    // Keyless transpositions: deterministic exhaustive SWEEP (key_len 0), one evaluation per config.
+    // Move-to-front/back: solved as a Patristocrat on the straight-alphabet decode, so it carries
+    // the Patristocrat profile (see the PATRISTOCRAT entry).
+    // Dynamic substitution: blind anneal over (keyed table, confusion letters) per period. Smooth
+    // landscape (errors stay local): long chains beat restarts (10x60000 ~97% @200 vs 30x20000
+    // ~94-97%). Tuned in tests/test_dynsub_solver.c.
+    // Stepkey: SWEEP cells for the tiny-key variants (key_len 0) + lean anneals for beat (coordinate
+    // ascent), progressive step (~700 block x step configs) and parity. Tuned in tests/test_stepkey_solver.c.
+    // Chaocipher variants: blind anneal over the starting alphabets (a needle, like type 96) -- the
+    // Chaocipher profile; the reliable mode is the constructive KPA (no engine budget).
+    // Wheel (single rotor / Kryha): a free-permutation anneal -- the Aristocrat profile.
+    // Rotor machines: the M-209 pins + lugs anneal (known-plaintext kick matching). Typex search and
+    // known-key decrypts use no engine budget.
+    { .cipher_type = HANDCODE, .default_shape = SHAPE_ANNEAL,
+      .a_n_restarts = 10, .a_n_hill_climbs = 60000,
+      .a_init_temp = 0.15, .a_min_temp = 0.0005, .a_cooling_rate = 0.0,
+      .a_backtracking_probability = 0.30,
+      .s_n_restarts = 10, .s_n_hill_climbs = 60000,
+      .s_slip_probability = 0.0005, .s_backtracking_probability = 0.20 },
+    { .cipher_type = K4LIKE, .default_shape = SHAPE_ANNEAL,
+      .a_n_restarts = 6, .a_n_hill_climbs = 20000,
+      .a_init_temp = 0.10, .a_min_temp = 0.001, .a_cooling_rate = 0.0,
+      .a_backtracking_probability = 0.30,
+      .s_n_restarts = 6, .s_n_hill_climbs = 20000,
+      .s_slip_probability = 0.0005, .s_backtracking_probability = 0.20 },
+    { .cipher_type = ROTORMACHINE, .default_shape = SHAPE_ANNEAL,
+      .a_n_restarts = 20, .a_n_hill_climbs = 100000,
+      .a_init_temp = 0.30, .a_min_temp = 0.001, .a_cooling_rate = 0.0,
+      .a_backtracking_probability = 0.30,
+      .s_n_restarts = 20, .s_n_hill_climbs = 100000,
+      .s_slip_probability = 0.0005, .s_backtracking_probability = 0.20 },
+    { .cipher_type = WHEEL, .default_shape = SHAPE_ANNEAL,
+      .a_n_restarts = 12, .a_n_hill_climbs = 200000,
+      .a_init_temp = 0.15, .a_min_temp = 0.0005, .a_cooling_rate = 0.0,
+      .a_backtracking_probability = 0.30,
+      .s_n_restarts = 60, .s_n_hill_climbs = 200000,
+      .s_slip_probability = 0.0005, .s_backtracking_probability = 0.20 },
+    { .cipher_type = CHAOVARIANT, .default_shape = SHAPE_ANNEAL,
+      .a_n_restarts = 20, .a_n_hill_climbs = 200000,
+      .a_init_temp = 0.30, .a_min_temp = 0.001, .a_cooling_rate = 0.0,
+      .a_backtracking_probability = 0.30,
+      .s_n_restarts = 120, .s_n_hill_climbs = 200000,
+      .s_slip_probability = 0.0005, .s_backtracking_probability = 0.20 },
+    { .cipher_type = STEPKEY, .default_shape = SHAPE_ANNEAL,
+      .a_n_restarts = 6, .a_n_hill_climbs = 8000,
+      .a_init_temp = 0.08, .a_min_temp = 0.001, .a_cooling_rate = 0.0,
+      .a_backtracking_probability = 0.30,
+      .s_n_restarts = 6, .s_n_hill_climbs = 8000,
+      .s_slip_probability = 0.0005, .s_backtracking_probability = 0.20 },
+    { .cipher_type = DYNSUB, .default_shape = SHAPE_ANNEAL,
+      .a_n_restarts = 10, .a_n_hill_climbs = 60000,
+      .a_init_temp = 0.10, .a_min_temp = 0.001, .a_cooling_rate = 0.0,
+      .a_backtracking_probability = 0.30,
+      .s_n_restarts = 10, .s_n_hill_climbs = 20000,
+      .s_slip_probability = 0.0005, .s_backtracking_probability = 0.20 },
+    { .cipher_type = MTF, .default_shape = SHAPE_ANNEAL,
+      .a_n_restarts = 12, .a_n_hill_climbs = 200000,
+      .a_init_temp = 0.15, .a_min_temp = 0.0005, .a_cooling_rate = 0.0,
+      .a_backtracking_probability = 0.30,
+      .s_n_restarts = 60, .s_n_hill_climbs = 200000,
+      .s_slip_probability = 0.0005, .s_backtracking_probability = 0.20 },
+    { .cipher_type = TRANSKEYLESS, .default_shape = SHAPE_ANNEAL,
+      .a_n_restarts = 1, .a_n_hill_climbs = 1,
+      .a_init_temp = 0.08, .a_min_temp = 0.001, .a_cooling_rate = 0.0,
+      .a_backtracking_probability = 0.0,
+      .s_n_restarts = 1, .s_n_hill_climbs = 1,
+      .s_slip_probability = 0.0, .s_backtracking_probability = 0.0 },
+    { .cipher_type = RKTRANS, .default_shape = SHAPE_ANNEAL,
+      .a_n_restarts = 4, .a_n_hill_climbs = 3000,
+      .a_init_temp = 0.08, .a_min_temp = 0.001, .a_cooling_rate = 0.0,
+      .a_backtracking_probability = 0.30,
+      .s_n_restarts = 4, .s_n_hill_climbs = 3000,
+      .s_slip_probability = 0.0005, .s_backtracking_probability = 0.20 },
+    { .cipher_type = POSOFFSET, .default_shape = SHAPE_ANNEAL,
+      .a_n_restarts = 10, .a_n_hill_climbs = 1000,
+      .a_init_temp = 0.08, .a_min_temp = 0.001, .a_cooling_rate = 0.0,
+      .a_backtracking_probability = 0.30,
+      .s_n_restarts = 10, .s_n_hill_climbs = 1000,
+      .s_slip_probability = 0.0005, .s_backtracking_probability = 0.20 },
     { .cipher_type = CHAOCIPHER, .default_shape = SHAPE_ANNEAL,
       .a_n_restarts = 20, .a_n_hill_climbs = 200000,
       .a_init_temp = 0.30, .a_min_temp = 0.001, .a_cooling_rate = 0.0,

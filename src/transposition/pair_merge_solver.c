@@ -388,6 +388,7 @@ void solve_pair_merge(char *ciphertext_str, char *cribtext_str,
         else {
             snprintf(path, sizeof path, "ngram_data/english/english_spaces_sixgrams.ngbin");
             order = 6;
+            resolve_data_path(path, sizeof path);
         }
         own_tbl = tbl = load_spaces_ngrams(path, order, cfg->verbose);
         if (!tbl) {
@@ -407,6 +408,7 @@ void solve_pair_merge(char *ciphertext_str, char *cribtext_str,
         } else {
             char dpath[MAX_FILENAME_LEN];
             snprintf(dpath, sizeof dpath, "OxfordEnglishWords.txt");
+            resolve_data_path(dpath, sizeof dpath);
             if (file_exists(dpath)) {
                 load_dictionary(dpath, &own_dict, &own_n, &own_max, false);
                 if (own_dict) ws = word_set_build(own_dict, own_n);

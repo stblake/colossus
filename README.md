@@ -9,6 +9,20 @@ https://groups.google.com/g/sci.crypt/c/hOCNN6L13CM/m/s85aEvsmrl0J
 
 The effort to make this program as efficient as possible was inspired by the homophonic solver in [AZDecrypt](https://github.com/doranchak/azdecrypt). 
 
+## Installation
+
+```bash
+make                         # build ./colossus (Homebrew gcc-16)
+sudo make install            # binary  -> /usr/local/bin/colossus
+sudo make install-data       # n-gram tables + dictionary -> /usr/local/share/colossus (~7 GB)
+```
+
+Override the location with `PREFIX=...` (e.g. `make install install-data PREFIX=$HOME/.local`).
+Ciphertext and crib files are read relative to the current directory. A relative
+`-ngramfile` or `-dictionary` path that isn't in the current directory is looked up in
+`$COLOSSUS_DATA`, then in the install data dir. So
+`colossus ... -ngramfile ngram_data/english/english_quadgrams.txt` works from any directory.
+
 ## Algorithmic Description of the Colossus Solver
 
 ### Stochastic Shotgun Hill Climbing Architecture

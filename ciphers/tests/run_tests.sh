@@ -255,6 +255,12 @@ fast | sequence_transposition_pp | st       | sequence_transposition_pp.txt | -l
 # swept and the n-gram picks Vigenere. Deterministic exact decrypt. Blind recovery is a documented
 # limitation (running key is gamed without a key or crib) -- see tests/test_running_key_solver.c.
 fast | running_key_known    | running-key   | running_key_known.txt   | -logprob -runningkeyfile running_key_known.key
+fast | k3_inscription       | transkeyless  | k3_inscription.txt      |
+fast | transkeyless_knight  | transkeyless  | transkeyless_knight.txt |
+fast | running_key_q3       | running-key   | running_key_q3.txt      | -rkquag 3 -runningkeyfile running_key_q3.key
+fast | rktrans_rt           | rktrans       | rktrans_rt.txt          | -runningkeyfile rktrans_rt.key
+fast | posoffset_vig_blind  | posoffset     | posoffset_vig_blind.txt | -posbase vig
+fast | posoffset_q3key      | posoffset     | posoffset_q3key.txt     | -posbase q3 -offsetplace key -posoffset -7+9 -posorigin 0 -cyclewordlen 8 -plaintextkeywordlen 7 -nrestarts 200
 # Period column order (AZdecrypt): periodic column-permutation transposition, composed to 2 stages.
 # Deterministic exhaustive solver (no -nrestarts/-nhillclimbs); this 168-letter case is a two-stage
 # cipher (56x3 UTP P:2 then 4x42 TP P:3) the solver inverts. See tests/test_period_column*.c.
@@ -291,6 +297,18 @@ fast | ragbaby_pp          | ragbaby       | ragbaby_pp.txt          | -nrestart
 # See tests/test_aristocrat*.c.
 fast | aristocrat_pp        | aristocrat    | aristocrat_pp.txt       | -logprob -nrestarts 8 -nhillclimbs 120000
 fast | patristocrat_pp      | patristocrat  | patristocrat_pp.txt     | -logprob -nrestarts 8 -nhillclimbs 120000
+fast | rotormachine_m209    | rotormachine  | rotormachine_m209.txt   | -rmvariant m209 -crib rotormachine_m209.crib -nthreads 4
+fast | wheel_rotor           | wheel         | wheel_rotor.txt         | -wheelvariant single_rotor -logprob
+fast | deckstream_solitaire | deckstream    | deckstream_solitaire.txt | -deckvariant solitaire -nthreads 4 -dictionary ../../OxfordEnglishWords.txt
+fast | k4like_ptautokey     | k4l_pt_autokey_vig | k4like_ptautokey.txt | -k4alphs KRYPTOS,BERLINCLOCK,PALIMPSEST,ABSCISSA,EASTNORTHEAST -gridwidth 7 -logprob -nthreads 4
+fast | k4like_mtf           | k4l_mtf_vig_columns | k4like_mtf.txt      | -k4alphs KRYPTOS,BERLINCLOCK,PALIMPSEST,ABSCISSA,EASTNORTHEAST -logprob -nthreads 4
+fast | handcode_alberti     | alberti       | handcode_alberti.txt    | -logprob
+fast | handcode_twoline     | twolinepair   | handcode_twoline.txt    | -logprob
+fast | keystream_pi         | keystream     | keystream_pi.txt        | -ksvariant transcendental
+fast | chaovariant_swapped  | chaovariant   | chaovariant_swapped.txt | -chaovariant swapped_disks -crib chaovariant_swapped.crib
+fast | stepkey_fib          | stepkey       | stepkey_fib.txt         |
+fast | dynsub_kpa           | dynsub        | dynsub_kpa.txt          | -crib dynsub_kpa.crib -dynconfusion SHUFFLE
+fast | mtf_back             | mtf           | mtf_back.txt            | -logprob -nrestarts 8 -nhillclimbs 120000
 # Checkerboard (ACA "Checkerboard", 5x5 keyed square, plaintext letter -> row/col LABEL digraph;
 # 25-letter alphabet, J->I). SIMPLE case (a): one label keyword per axis, so each letter has exactly
 # one digraph and the square + label order fold into a free 25-code -> 25-letter bijection -- an

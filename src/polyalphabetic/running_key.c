@@ -9,9 +9,23 @@
 
 #include "running_key.h"
 
+// Running Key I-IV alphabet tables (setup-time, read-only during the search).
+static int g_rkq_AP[26], g_rkq_APinv[26], g_rkq_AC[26], g_rkq_ACinv[26];
+
+void rk_set_quag_alphabets(const int AP[], const int AC[]) {
+    for (int i = 0; i < 26; i++) { g_rkq_AP[i] = AP[i]; g_rkq_AC[i] = AC[i]; }
+    for (int i = 0; i < 26; i++) { g_rkq_APinv[AP[i]] = i; g_rkq_ACinv[AC[i]] = i; }
+}
+
+static inline int rkq_shift(int k, int family) {
+    return (family == RK_Q1) ? (k - g_rkq_APinv[0] + 26) % 26 : g_rkq_ACinv[k];
+}
+
 // Encipher one plaintext letter p against key letter k.
 int rk_encode_char(int p, int k, int family) {
     switch (family) {
+    case RK_Q1: case RK_Q2: case RK_Q3: case RK_Q4:   // C = AC[APinv[P] + shift(K)]
+        return g_rkq_AC[(g_rkq_APinv[p] + rkq_shift(k, family)) % 26];
     case RK_BEAUFORT:                                   // C = K - P (mod 26)
         return (k - p + g_alpha) % g_alpha;
     case RK_VARIANT:                                    // C = P - K (mod 26)
@@ -30,6 +44,8 @@ int rk_encode_char(int p, int k, int family) {
 // Recover one plaintext letter from ciphertext letter c against key letter k.
 int rk_decode_char(int c, int k, int family) {
     switch (family) {
+    case RK_Q1: case RK_Q2: case RK_Q3: case RK_Q4:   // P = AP[ACinv[C] - shift(K)]
+        return g_rkq_AP[(g_rkq_ACinv[c] - rkq_shift(k, family) + 26) % 26];
     case RK_BEAUFORT:                                   // P = K - C (mod 26)
         return (k - c + g_alpha) % g_alpha;
     case RK_VARIANT:                                    // P = C + K (mod 26)
@@ -47,6 +63,10 @@ int rk_decode_char(int c, int k, int family) {
 
 int rk_key_from_pt(int c, int p, int family) {
     switch (family) {
+    case RK_Q1: case RK_Q2: case RK_Q3: case RK_Q4: { // shift = ACinv[C] - APinv[P]
+        int sh = (g_rkq_ACinv[c] - g_rkq_APinv[p] + 26) % 26;
+        return (family == RK_Q1) ? (sh + g_rkq_APinv[0]) % 26 : g_rkq_AC[sh];
+    }
     case RK_BEAUFORT:                                   // p = k - c  =>  k = p + c
         return (p + c) % g_alpha;
     case RK_VARIANT:                                    // p = c + k  =>  k = p - c
@@ -79,6 +99,10 @@ const char *rk_family_name(int family) {
     case RK_BEAUFORT: return "Beaufort";
     case RK_VARIANT:  return "Variant";
     case RK_PORTA:    return "Porta";
+    case RK_Q1:       return "Quagmire I";
+    case RK_Q2:       return "Quagmire II";
+    case RK_Q3:       return "Quagmire III";
+    case RK_Q4:       return "Quagmire IV";
     case RK_VIGENERE:
     default:          return "Vigenere";
     }

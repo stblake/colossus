@@ -272,6 +272,28 @@
 #include "compressocrat_solver.h"
 #include "enigma_solver.h"
 #include "chaocipher_solver.h"
+#include "posoffset_solver.h"
+#include "rktrans_solver.h"
+#include "transkeyless_solver.h"
+#include "mtf_solver.h"
+#include "dynsub_solver.h"
+#include "stepkey_solver.h"
+#include "chaovariant_solver.h"
+#include "k4like.h"
+#include "k4like_solver.h"
+#include "handcode_solver.h"
+#include "keystream_solver.h"
+#include "deckstream_solver.h"
+#include "wheel_solver.h"
+#include "rotormachine_solver.h"
+#include "rotormachine.h"
+#include "wheel.h"
+#include "deckstream.h"
+#include "keystream.h"
+#include "chaomachine.h"
+#include "stepkey.h"
+#include "keyless_trans.h"
+#include "posoffset.h"
 #include "spaces.h"
 
 #include <sys/wait.h>   // waitpid() for the "-type all" subprocess sweep
@@ -388,6 +410,12 @@ void init_config(ColossusConfig *cfg) {
     cfg->unit_size = 0;                // PAIR_MERGE: sweep unit sizes 1..3
     cfg->stream_order = PM_ORDER_BOTH; // PAIR_MERGE: try column- and row-major stream reading
     cfg->word_penalty = 4.3;           // PAIR_MERGE: log10 cost of each non-dictionary word
+    cfg->posoff_str[0] = '\0'; cfg->posoff_present = false;      // POSOFFSET: offset unknown
+    cfg->posoff_moduli[0] = '\0'; cfg->posoff_moduli_present = false;
+    cfg->posoff_origin = 1; cfg->posoff_origin_present = false;  // try origins 0 and 1
+    cfg->posoff_base = -1; cfg->posoff_place = -1;               // all 14 schemes
+    cfg->posoff_maxterms = 2; cfg->posoff_maxmod = 20;
+    cfg->posoff_topk = 48; cfg->posoff_exhaustive = false;
 
     cfg->delimiter = 0;                 // 0 => per-character / 0..25 letter decode (ord())
     cfg->delimiter_present = false;
@@ -395,6 +423,26 @@ void init_config(ColossusConfig *cfg) {
     cfg->runningkey_present = false;    // Running Key: -runningkeyfile gives a KNOWN key text
     cfg->runningkey_file[0] = '\0';
     cfg->runningkey_independent = false; // -indepkey: general blind mode (else ACA self-keyed)
+    cfg->kt_variant = -1;                // TRANSKEYLESS: every variant
+    cfg->token_width = 0;                // per-character symbols (historical)
+    cfg->mtf_mode = -1;                  // MTF: pick front/back by IoC
+    cfg->sk_variant = -1;                // STEPKEY: all variants except noise
+    cfg->chm_variant = -1; cfg->chm_cut = 0; cfg->chm_read = -1; cfg->chm_period = 0; cfg->chm_seed = -1;
+    cfg->chm_splices[0] = cfg->chm_rot[0] = cfg->chm_keyword[0] = '\0';
+    cfg->chm_kpa_nodes = 0;
+    cfg->ks_variant = -1; cfg->ks_lcgmod = 0; cfg->ks_r30maxstart = 0;
+    cfg->dk_variant = -1; cfg->dk_pass[0] = '\0'; cfg->dk_pairs = false;
+    cfg->rm_variant = -1; cfg->rm_keyfile[0] = '\0'; cfg->rm_typexsearch = false;
+    cfg->k4_variant = -1; cfg->k4_width = 0; cfg->k4_nhc_cli = false;
+    cfg->hc_variant = -1; cfg->hc_bookfile[0] = '\0'; cfg->hc_dummypos[0] = '\0'; cfg->hc_dummymax = 0; cfg->k4_alphs[0] = '\0';
+    cfg->wh_variant = -1; cfg->wh_kryhasteps[0] = cfg->wh_lc4state[0] = cfg->wh_lc4nonce[0] = '\0';
+    cfg->dk_minlen = 0; cfg->dk_maxlen = 0; cfg->dk_spritz_w = 0;
+    cfg->ks_transdigits[0] = cfg->ks_keywordfile[0] = '\0';
+    cfg->sk_noise_lo = 1u; cfg->sk_noise_hi = 2147483646u;
+    cfg->dyn_confusion[0] = '\0'; cfg->dyn_confusion_present = false;
+    cfg->pretrans_spec[0] = '\0'; cfg->pretrans_present = false;
+    cfg->rk_order = -1;                  // RKTRANS: try both RT and TR
+    cfg->rk_quag = 0;                    // -rkquag: straight-alphabet families (Running Key I-IV off)
     cfg->bacon_mode = BAC_MODE_AUTO;     // Baconian: sweep both per-letter and per-word (-baconmode)
     cfg->twincipher_present = false;     // Twin Bifid/Trifid: -cipher2 gives the SECOND ciphertext
     cfg->twincipher_file[0] = '\0';
@@ -475,6 +523,25 @@ static void read_cipher_sample(int argc, char **argv, char *buf, int cap) {
 //     an all-digit ciphertext; every letter-based type needs letters.
 //   - Morbit's digits are 1..9, so a '0' rules it out.
 //   - ADFGX / ADFGVX ciphertext is written only in their label letters.
+// Types kept OUT of the -type all sweep because a blind solve is a large outer search (unknown
+// offsets, machine settings, needle keyspaces): they are run explicitly with their pins.
+static bool type_in_all_sweep(int type) {
+    switch (type) {
+    case POSOFFSET: return false;
+    case RKTRANS:   return false;   // needs -runningkeyfile
+    case DYNSUB:    return false;
+    case STEPKEY:   return false;
+    case CHAOVARIANT: return false; // needs -chaovariant
+    case K4LIKE: return false;      // needs -k4variant (a scheme sweep of pipeline anneals)
+    case HANDCODE: return false;    // needs -hcvariant (and reads the cipher file itself)
+    case KEYSTREAM: return false;   // needs -ksvariant
+    case DECKSTREAM: return false;  // needs -deckvariant
+    case WHEEL:     return false;   // needs -wheelvariant
+    case ROTORMACHINE: return false; // needs -rmvariant   // ~700 progressive-step anneal configs: run explicitly   // a period sweep of long anneals: run explicitly
+    default: return true;
+    }
+}
+
 static bool cipher_type_plausible(int type, const char *cipher) {
     bool has_letters = false, has_digits = false, has_zero = false;
     bool seen[26]; memset(seen, 0, sizeof seen);
@@ -558,6 +625,11 @@ static int run_all_types(int argc, char **argv) {
             continue;
         }
 
+        if (!type_in_all_sweep(t)) {
+            printf("  SKIP  type %2d  %-38s (heavy search space: run it explicitly)\n", t, name);
+            n_skipped++;
+            continue;
+        }
         if (!cipher_type_plausible(t, sample)) {
             printf("  SKIP  type %2d  %-38s (ciphertext not of this form)\n", t, name);
             n_skipped++;
@@ -668,6 +740,8 @@ static void print_help(const char *prog) {
 "  -ngramfile <file>       N-gram frequency table (e.g. ngram_data/english/english_quadgrams.txt).\n"
 "                          A dense 8-bit .ngbin table (see -writengrambin) is auto-\n"
 "                          detected by its magic and mmap'd (implies -logprob).\n"
+"                          A relative n-gram/dictionary path not found in the cwd is\n"
+"                          looked up in $COLOSSUS_DATA, then " COLOSSUS_DATADIR ".\n"
 "\n"
 "READABILITY (-spaces)\n"
 "  -spaces                 After the best plaintext for each report is found, run an\n"
@@ -786,6 +860,45 @@ static void print_help(const char *prog) {
 "  -unitsize <n>           Pair-merge: characters per dealt unit (0 = try 1..3). [0]\n"
 "  -streamorder <o>        Pair-merge: stream reading order col | row | both.   [both]\n"
 "  -wordpenalty <x>        Pair-merge: log10 cost per non-dictionary word.      [4.3]\n"
+"  -posoffset <terms>      Posoffset: known offset, e.g. +5-12 or +2*7.       [search]\n"
+"  -posmoduli <m,m>        Posoffset: pin the offset moduli (signs searched).\n"
+"  -posorigin <n>          Posoffset: n of the first letter.                  [0 and 1]\n"
+"  -posbase <b>            Posoffset: vig|beau|porta|auto|q1|q2|q3|q4.           [all]\n"
+"  -offsetplace <p>        Posoffset: where the offset is added, ct|pt|key.      [all]\n"
+"  -posmaxterms/-posmaxmod Posoffset: unknown-offset search bounds.           [2 / 20]\n"
+"  -postopk <k>            Posoffset: ranked (offset, period) pairs kept.        [48]\n"
+"  -posexhaustive          Posoffset: also enumerate non-decoupled schemes blind.\n"
+"  -rkquag <1..4>          Running key: Quagmire I-IV tableau (Running Key I-IV).\n"
+"  -rkorder <rt|tr|both>   Rktrans: running key then transposition, or reverse.  [both]\n"
+"  -rmvariant <v>          Rotormachine: typex | m209 | sigaba (-machinekey <file>, -typexsearch).\n"
+"  -k4variant <id>         K4-like: which scheme (k4l_ct_autokey ... ; -type k4l_<id> also works).\n"
+"                          -machinekey <file> pins any of its generator fields (s1_primer=KRYPTOS ...).\n"
+"  -gridwidth <W>          K4-like: pin the grid width (default sweep 5..9).\n"
+"  -hcvariant <v>          Handcode: alberti | twolinepair | dummygroups | bookcipher (-bookfile <text>,\n"
+"                          -dummypositions 3,8, -dummymax N). -type alberti etc. also select the variant.\n"
+"  -k4alphs <a,b,...>      K4-like: free alphabets range over these keywords + the straight\n"
+"                          alphabet (e.g. KRYPTOS,PALIMPSEST,ABSCISSA,BERLINCLOCK) instead of a free search.\n"
+"  -wheelvariant <v>       Wheel: single_rotor | kryha (-kryhasteps 3-1-4) | lc4 (-lc4state, -lc4nonce).\n"
+"  -deckvariant <name>     Deckstream: solitaire[_variant] | mirdek | mirdek_no_iv | rc4_26 | spritz_26.\n"
+"  -deckpass <phrase>      Deckstream: known passphrase.  -spritzw <w>: Spritz step.\n"
+"  -deckpairs              Deckstream: also try two-word passphrases (-deckminlen/-deckmaxlen, 6..10).\n"
+"  -ksvariant <v>          Keystream: transcendental|lcg|lagfib|rule30.\n"
+"  -lcgmod <m>             Keystream lcg: modulus (crib-driven search).        [10000]\n"
+"  -r30maxstart <g>        Keystream rule30: warm-up starts scanned.             [500]\n"
+"  -transdigits <file>     Keystream: replacement pi/e digits (lines 'pi ...', 'e ...').\n"
+"  -keywordfile <file>     Keyword list for dictionary attacks (rule30, solitaire, rc4).\n"
+"  -chaovariant <name>     Chaovariant: which variant (e.g. double_splice, ofb_keystream).\n"
+"  -chaocut/-chaoread/-chaoperiod/-chaoseed  Chaovariant keyed params (swept in KPA).\n"
+"  -chaosplices <1-3-2>  -chaorot <WORD>  -chaokeyword <WORD>  Chaovariant keyed lists.\n"
+"  -stepvariant <v>        Stepkey: progcaesar|fibshift|wordcaesar|delta|neighbour|beat|\n"
+"                          progstep|parity|noise|all (all excludes noise)       [all]\n"
+"  -noiserange <lo> <hi>   Stepkey noise: seed range scanned.        [1 2147483646]\n"
+"  -dynconfusion <word>    Dynsub: the known confusion keyword.\n"
+"  -mtfmode <front|back>   Mtf: list move direction.                      [by IoC]\n"
+"  -tokenwidth <w>         Homophonic: fixed-width symbol tokens (e.g. 2-digit codes). [1]\n"
+"  -pretrans <v:p,..>      Undo a known keyless transposition first (e.g. knight:9,17,1,2).\n"
+"  -transvariant <v>       Transkeyless: skip|reverse|pairswap|faro|josephus|route|scytale|\n"
+"                          scytalefaces|knight|inscription|revwords|wordcol|nullnth|all [all]\n"
 "  -transperoffset <o> <p> Post-decrypt periodic-decimation transposition stage.\n"
 "  -transmatrix <w1> <w2> <cw|ccw>  Post-decrypt double-rotation transposition.\n"
 "\n", prog, prog, prog);
@@ -865,6 +978,10 @@ int main(int argc, char **argv) {
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-type") == 0 && i + 1 < argc) {
             cfg.cipher_type = parse_cipher_type(argv[i + 1]);
+            if (cfg.cipher_type == K4LIKE && strncmp(argv[i + 1], "k4l_", 4) == 0)
+                cfg.k4_variant = k4l_scheme_parse(argv[i + 1]);   // -type k4l_<scheme>
+            if (cfg.cipher_type == HANDCODE && hc_variant_parse(argv[i + 1]) >= 0)
+                cfg.hc_variant = hc_variant_parse(argv[i + 1]);   // -type alberti etc.
         } else if (strcmp(argv[i], "-method") == 0 && i + 1 < argc) {
             char *m = argv[i + 1];
             if (strcasecmp(m, "shotgun") == 0) cfg.method = METHOD_SHOTGUN;
@@ -942,6 +1059,163 @@ int main(int argc, char **argv) {
             strncpy(cfg.runningkey_file, argv[++i], MAX_FILENAME_LEN - 1);
             cfg.runningkey_file[MAX_FILENAME_LEN - 1] = '\0';
             printf("-runningkeyfile %s\n", cfg.runningkey_file);
+        } else if (strcmp(argv[i], "-chaovariant") == 0) {
+            const char *v = argv[++i];
+            cfg.chm_variant = chm_variant_parse(v);
+            if (cfg.chm_variant < 0) {
+                printf("\n\nERROR: unknown -chaovariant '%s'; one of:", v);
+                for (int q = 0; q < CHM_N_VARIANTS; q++) printf(" %s", CHM_VARIANTS[q].name);
+                printf("\n\n");
+                return 0;
+            }
+            printf("-chaovariant %s\n", v);
+        } else if (strcmp(argv[i], "-k4variant") == 0) {
+            const char *v = argv[++i];
+            cfg.k4_variant = k4l_scheme_parse(v);
+            if (cfg.k4_variant < 0) {
+                printf("\n\nERROR: unknown -k4variant '%s'; one of:", v);
+                for (int q = 0; q < K4L_N_SCHEMES; q++) printf(" %s", K4L_SCHEMES[q].id);
+                printf("\n\n");
+                return 0;
+            }
+            printf("-k4variant %s\n", v);
+        } else if (strcmp(argv[i], "-k4alphs") == 0) {
+            snprintf(cfg.k4_alphs, sizeof cfg.k4_alphs, "%s", argv[++i]); printf("-k4alphs %s\n", cfg.k4_alphs);
+        } else if (strcmp(argv[i], "-hcvariant") == 0) {
+            const char *v = argv[++i];
+            cfg.hc_variant = hc_variant_parse(v);
+            if (cfg.hc_variant < 0) { printf("\n\nERROR: unknown -hcvariant '%s' (alberti twolinepair dummygroups bookcipher).\n\n", v); return 0; }
+            printf("-hcvariant %s\n", v);
+        } else if (strcmp(argv[i], "-bookfile") == 0) {
+            snprintf(cfg.hc_bookfile, sizeof cfg.hc_bookfile, "%s", argv[++i]); printf("-bookfile %s\n", cfg.hc_bookfile);
+        } else if (strcmp(argv[i], "-dummypositions") == 0) {
+            snprintf(cfg.hc_dummypos, sizeof cfg.hc_dummypos, "%s", argv[++i]); printf("-dummypositions %s\n", cfg.hc_dummypos);
+        } else if (strcmp(argv[i], "-dummymax") == 0) {
+            cfg.hc_dummymax = atoi(argv[++i]); printf("-dummymax %d\n", cfg.hc_dummymax);
+        } else if (strcmp(argv[i], "-gridwidth") == 0) {
+            cfg.k4_width = atoi(argv[++i]); printf("-gridwidth %d\n", cfg.k4_width);
+        } else if (strcmp(argv[i], "-rmvariant") == 0) {
+            const char *v = argv[++i];
+            cfg.rm_variant = rm_variant_parse(v);
+            if (cfg.rm_variant < 0) { printf("\n\nERROR: unknown -rmvariant '%s' (typex m209 sigaba).\n\n", v); return 0; }
+            printf("-rmvariant %s\n", v);
+        } else if (strcmp(argv[i], "-machinekey") == 0) {
+            snprintf(cfg.rm_keyfile, sizeof cfg.rm_keyfile, "%s", argv[++i]); printf("-machinekey %s\n", cfg.rm_keyfile);
+        } else if (strcmp(argv[i], "-typexsearch") == 0) {
+            cfg.rm_typexsearch = true; printf("-typexsearch\n");
+        } else if (strcmp(argv[i], "-wheelvariant") == 0) {
+            const char *v = argv[++i];
+            cfg.wh_variant = wh_variant_parse(v);
+            if (cfg.wh_variant < 0) { printf("\n\nERROR: unknown -wheelvariant '%s' (single_rotor kryha lc4).\n\n", v); return 0; }
+            printf("-wheelvariant %s\n", v);
+        } else if (strcmp(argv[i], "-kryhasteps") == 0) {
+            snprintf(cfg.wh_kryhasteps, sizeof cfg.wh_kryhasteps, "%s", argv[++i]); printf("-kryhasteps %s\n", cfg.wh_kryhasteps);
+        } else if (strcmp(argv[i], "-lc4state") == 0) {
+            snprintf(cfg.wh_lc4state, sizeof cfg.wh_lc4state, "%s", argv[++i]); printf("-lc4state %s\n", cfg.wh_lc4state);
+        } else if (strcmp(argv[i], "-lc4nonce") == 0) {
+            snprintf(cfg.wh_lc4nonce, sizeof cfg.wh_lc4nonce, "%s", argv[++i]); printf("-lc4nonce %s\n", cfg.wh_lc4nonce);
+        } else if (strcmp(argv[i], "-deckvariant") == 0) {
+            const char *v = argv[++i];
+            cfg.dk_variant = dk_variant_parse(v);
+            if (cfg.dk_variant < 0) {
+                printf("\n\nERROR: unknown -deckvariant '%s'; one of:", v);
+                for (int q = 0; q < DK_N_VARIANTS; q++) printf(" %s", DK_VARIANTS[q].name);
+                printf("\n\n");
+                return 0;
+            }
+            printf("-deckvariant %s\n", v);
+        } else if (strcmp(argv[i], "-deckpass") == 0) {
+            snprintf(cfg.dk_pass, sizeof cfg.dk_pass, "%s", argv[++i]); printf("-deckpass %s\n", cfg.dk_pass);
+        } else if (strcmp(argv[i], "-deckpairs") == 0) {
+            cfg.dk_pairs = true; printf("-deckpairs\n");
+        } else if (strcmp(argv[i], "-deckminlen") == 0) {
+            cfg.dk_minlen = atoi(argv[++i]); printf("-deckminlen %d\n", cfg.dk_minlen);
+        } else if (strcmp(argv[i], "-deckmaxlen") == 0) {
+            cfg.dk_maxlen = atoi(argv[++i]); printf("-deckmaxlen %d\n", cfg.dk_maxlen);
+        } else if (strcmp(argv[i], "-spritzw") == 0) {
+            cfg.dk_spritz_w = atoi(argv[++i]); printf("-spritzw %d\n", cfg.dk_spritz_w);
+        } else if (strcmp(argv[i], "-ksvariant") == 0) {
+            const char *v = argv[++i];
+            cfg.ks_variant = ks_variant_parse(v);
+            if (cfg.ks_variant < 0) { printf("\n\nERROR: unknown -ksvariant '%s' (transcendental lcg lagfib rule30).\n\n", v); return 0; }
+            printf("-ksvariant %s\n", v);
+        } else if (strcmp(argv[i], "-lcgmod") == 0) {
+            cfg.ks_lcgmod = atol(argv[++i]); printf("-lcgmod %ld\n", cfg.ks_lcgmod);
+        } else if (strcmp(argv[i], "-r30maxstart") == 0) {
+            cfg.ks_r30maxstart = atoi(argv[++i]); printf("-r30maxstart %d\n", cfg.ks_r30maxstart);
+        } else if (strcmp(argv[i], "-transdigits") == 0) {
+            snprintf(cfg.ks_transdigits, sizeof cfg.ks_transdigits, "%s", argv[++i]); printf("-transdigits %s\n", cfg.ks_transdigits);
+        } else if (strcmp(argv[i], "-keywordfile") == 0) {
+            snprintf(cfg.ks_keywordfile, sizeof cfg.ks_keywordfile, "%s", argv[++i]); printf("-keywordfile %s\n", cfg.ks_keywordfile);
+        } else if (strcmp(argv[i], "-kpanodes") == 0) {
+            cfg.chm_kpa_nodes = atol(argv[++i]); printf("-kpanodes %ld\n", cfg.chm_kpa_nodes);
+        } else if (strcmp(argv[i], "-chaocut") == 0) {
+            cfg.chm_cut = atoi(argv[++i]); printf("-chaocut %d\n", cfg.chm_cut);
+        } else if (strcmp(argv[i], "-chaoread") == 0) {
+            cfg.chm_read = atoi(argv[++i]); printf("-chaoread %d\n", cfg.chm_read);
+        } else if (strcmp(argv[i], "-chaoperiod") == 0) {
+            cfg.chm_period = atoi(argv[++i]); printf("-chaoperiod %d\n", cfg.chm_period);
+        } else if (strcmp(argv[i], "-chaoseed") == 0) {
+            const char *s = argv[++i];
+            cfg.chm_seed = isalpha((unsigned char) s[0]) ? toupper((unsigned char) s[0]) - 'A' : atoi(s);
+            printf("-chaoseed %s\n", s);
+        } else if (strcmp(argv[i], "-chaosplices") == 0) {
+            snprintf(cfg.chm_splices, sizeof cfg.chm_splices, "%s", argv[++i]); printf("-chaosplices %s\n", cfg.chm_splices);
+        } else if (strcmp(argv[i], "-chaorot") == 0) {
+            snprintf(cfg.chm_rot, sizeof cfg.chm_rot, "%s", argv[++i]); printf("-chaorot %s\n", cfg.chm_rot);
+        } else if (strcmp(argv[i], "-chaokeyword") == 0) {
+            snprintf(cfg.chm_keyword, sizeof cfg.chm_keyword, "%s", argv[++i]); printf("-chaokeyword %s\n", cfg.chm_keyword);
+        } else if (strcmp(argv[i], "-stepvariant") == 0) {
+            const char *v = argv[++i];
+            cfg.sk_variant = strcmp(v, "all") ? sk_variant_parse(v) : -1;
+            if (strcmp(v, "all") && cfg.sk_variant < 0) {
+                printf("\n\nERROR: unknown -stepvariant '%s' (progcaesar fibshift wordcaesar delta neighbour beat progstep noise parity all).\n\n", v);
+                return 0;
+            }
+            printf("-stepvariant %s\n", v);
+        } else if (strcmp(argv[i], "-noiserange") == 0) {
+            // STEPKEY noise: seed scan range lo..hi (inclusive).
+            cfg.sk_noise_lo = (uint32_t) strtoul(argv[++i], NULL, 10);
+            cfg.sk_noise_hi = (uint32_t) strtoul(argv[++i], NULL, 10);
+            printf("-noiserange %u %u\n", cfg.sk_noise_lo, cfg.sk_noise_hi);
+        } else if (strcmp(argv[i], "-dynconfusion") == 0) {
+            snprintf(cfg.dyn_confusion, sizeof cfg.dyn_confusion, "%s", argv[++i]);
+            cfg.dyn_confusion_present = true;
+            printf("-dynconfusion %s\n", cfg.dyn_confusion);
+        } else if (strcmp(argv[i], "-mtfmode") == 0) {
+            const char *m = argv[++i];
+            cfg.mtf_mode = !strcmp(m, "front") ? 0 : !strcmp(m, "back") ? 1 : -1;
+            printf("-mtfmode %s\n", m);
+        } else if (strcmp(argv[i], "-tokenwidth") == 0) {
+            // Homophonic: cut a delimiter-free symbol stream into fixed-width tokens (e.g. 2 for
+            // 2-digit codes: Polybius, cyclic homophonic, Z340-style). Whitespace is skipped.
+            cfg.token_width = atoi(argv[++i]);
+            printf("-tokenwidth %d\n", cfg.token_width);
+        } else if (strcmp(argv[i], "-pretrans") == 0) {
+            // Undo a KNOWN keyless transposition (transkeyless variant + params) on the decoded
+            // symbol stream before the solver runs, e.g. -pretrans knight:9,17,1,2 (Z340 style).
+            snprintf(cfg.pretrans_spec, sizeof cfg.pretrans_spec, "%s", argv[++i]);
+            cfg.pretrans_present = true;
+            printf("-pretrans %s\n", cfg.pretrans_spec);
+        } else if (strcmp(argv[i], "-transvariant") == 0) {
+            const char *v = argv[++i];
+            cfg.kt_variant = strcmp(v, "all") ? kt_variant_parse(v) : -1;
+            if (strcmp(v, "all") && cfg.kt_variant < 0) {
+                printf("\n\nERROR: unknown -transvariant '%s' (skip reverse pairswap faro josephus route scytale scytalefaces knight inscription revwords wordcol nullnth all).\n\n", v);
+                return 0;
+            }
+            printf("-transvariant %s\n", v);
+        } else if (strcmp(argv[i], "-rkorder") == 0) {
+            // RKTRANS: rt = running key then transposition, tr = transposition then key, both.
+            const char *o = argv[++i];
+            cfg.rk_order = !strcmp(o, "rt") ? 0 : !strcmp(o, "tr") ? 1 : -1;
+            printf("-rkorder %s\n", o);
+        } else if (strcmp(argv[i], "-rkquag") == 0) {
+            // Running Key I-IV: the Quagmire I-IV tableau with the running-key letter as the
+            // indicator (keyed alphabets via -plaintextkeyword / -ciphertextkeyword, or annealed
+            // against a known -runningkeyfile).
+            cfg.rk_quag = atoi(argv[++i]);
+            printf("-rkquag %d\n", cfg.rk_quag);
         } else if (strcmp(argv[i], "-indepkey") == 0) {
             // Running Key: general blind mode (key is an unrelated English text), vs the
             // ACA default where the plaintext's first half is its own running key.
@@ -1100,6 +1374,7 @@ int main(int argc, char **argv) {
             printf("-nsigmathreshold %.4f\n", cfg.n_sigma_threshold);
         } else if (strcmp(argv[i], "-nhillclimbs") == 0) {
             cfg.n_hill_climbs = atoi(argv[++i]);
+            cfg.k4_nhc_cli = true;
             printf("-nhillclimbs %d\n", cfg.n_hill_climbs);
         } else if (strcmp(argv[i], "-nrestarts") == 0) {
             cfg.n_restarts = atoi(argv[++i]);
@@ -1337,6 +1612,41 @@ int main(int argc, char **argv) {
             cfg.stream_order = (strcmp(o, "col") == 0) ? PM_ORDER_COL :
                                (strcmp(o, "row") == 0) ? PM_ORDER_ROW : PM_ORDER_BOTH;
             printf("-streamorder %s\n", o);
+        } else if (strcmp(argv[i], "-posoffset") == 0) {
+            // POSOFFSET: the known position offset, e.g. "+5-12" or "+2*7".
+            snprintf(cfg.posoff_str, sizeof cfg.posoff_str, "%s", argv[++i]);
+            cfg.posoff_present = true;
+            printf("-posoffset %s\n", cfg.posoff_str);
+        } else if (strcmp(argv[i], "-posmoduli") == 0) {
+            snprintf(cfg.posoff_moduli, sizeof cfg.posoff_moduli, "%s", argv[++i]);
+            cfg.posoff_moduli_present = true;
+            printf("-posmoduli %s\n", cfg.posoff_moduli);
+        } else if (strcmp(argv[i], "-posorigin") == 0) {
+            cfg.posoff_origin = atoi(argv[++i]);
+            cfg.posoff_origin_present = true;
+            printf("-posorigin %d\n", cfg.posoff_origin);
+        } else if (strcmp(argv[i], "-posbase") == 0) {
+            const char *b = argv[++i];
+            cfg.posoff_base = posoff_base_parse(b);
+            if (cfg.posoff_base < 0) { printf("\n\nERROR: unknown -posbase '%s' (vig|beau|porta|auto|q1|q2|q3|q4).\n\n", b); return 0; }
+            printf("-posbase %s\n", b);
+        } else if (strcmp(argv[i], "-offsetplace") == 0) {
+            const char *pl = argv[++i];
+            cfg.posoff_place = posoff_place_parse(pl);
+            if (cfg.posoff_place < 0) { printf("\n\nERROR: unknown -offsetplace '%s' (ct|pt|key).\n\n", pl); return 0; }
+            printf("-offsetplace %s\n", pl);
+        } else if (strcmp(argv[i], "-posmaxterms") == 0) {
+            cfg.posoff_maxterms = atoi(argv[++i]);
+            printf("-posmaxterms %d\n", cfg.posoff_maxterms);
+        } else if (strcmp(argv[i], "-posmaxmod") == 0) {
+            cfg.posoff_maxmod = atoi(argv[++i]);
+            printf("-posmaxmod %d\n", cfg.posoff_maxmod);
+        } else if (strcmp(argv[i], "-postopk") == 0) {
+            cfg.posoff_topk = atoi(argv[++i]);
+            printf("-postopk %d\n", cfg.posoff_topk);
+        } else if (strcmp(argv[i], "-posexhaustive") == 0) {
+            cfg.posoff_exhaustive = true;
+            printf("-posexhaustive\n");
         } else if (strcmp(argv[i], "-wordpenalty") == 0) {
             // PAIR_MERGE: log10 penalty per completed non-dictionary word (0 = off). Default 4.3.
             cfg.word_penalty = atof(argv[++i]);
@@ -1597,6 +1907,32 @@ int main(int argc, char **argv) {
         printf("\nAttacking a Compressocrat cipher (fractionation twin of Fractionated Morse: a fixed {1,2,3} Huffman code + a keyed 26-alphabet mapping trigraphs to ciphertext letters; keyed-alphabet anneal with a validity reward).\n\n");
     } else if (cfg.cipher_type == ENIGMA) {
         printf("\nAttacking an Enigma cipher (rotor machine; ciphertext-only IoC/ring/plugboard attack after Gillogly, a known-key decrypt when pinned, or the Turing-Welchman Bombe with -bombe + a crib).\n\n");
+    } else if (cfg.cipher_type == ROTORMACHINE) {
+        printf("\nAttacking a rotor / pin-and-lug machine (Typex, M-209, SIGABA): known key, Typex start search, M-209 known-plaintext anneal.\n\n");
+    } else if (cfg.cipher_type == WHEEL) {
+        printf("\nAttacking a small stepping machine (single rotor / Kryha anneal, LC4 known-key decrypt).\n\n");
+    } else if (cfg.cipher_type == DECKSTREAM) {
+        printf("\nAttacking a passphrase-keyed deck / state cipher (Solitaire family, Mirdek, RC4/Spritz-26): known passphrase or a dictionary attack.\n\n");
+    } else if (cfg.cipher_type == KEYSTREAM) {
+        printf("\nAttacking an additive keystream cipher (pi/e digits, LCG, lagged-Fibonacci autokey or Rule 30; exhaustive / constructive / dictionary search).\n\n");
+    } else if (cfg.cipher_type == HANDCODE) {
+        printf("\nAttacking a hand system (Alberti disk, Two-Line Pair, dummy groups, book cipher).\n\n");
+    } else if (cfg.cipher_type == K4LIKE) {
+        printf("\nAttacking a K4-like layered scheme (generic pipeline anneal; grid width / tableau rules / routes swept as configs).\n\n");
+    } else if (cfg.cipher_type == CHAOVARIANT) {
+        printf("\nAttacking a Chaocipher variant (generic two-disk machine; constructive known-plaintext reconstruction from a crib prefix, or a blind anneal).\n\n");
+    } else if (cfg.cipher_type == STEPKEY) {
+        printf("\nAttacking a position-/text-keyed shift cipher (exhaustive small keys, beat coordinate ascent, progressive-step / parity anneals, seeded-noise scan).\n\n");
+    } else if (cfg.cipher_type == DYNSUB) {
+        printf("\nAttacking a Dynamic Substitution (Ritter): known key, constructive known-plaintext reconstruction from a crib prefix, or a blind anneal.\n\n");
+    } else if (cfg.cipher_type == MTF) {
+        printf("\nAttacking a move-to-front / move-to-back substitution (reduced exactly to a Patristocrat: the straight-alphabet decode is a monoalphabetic image of the plaintext).\n\n");
+    } else if (cfg.cipher_type == TRANSKEYLESS) {
+        printf("\nAttacking a keyless / small-parameter transposition (skip, reverse, faro, Josephus, routes, scytales, knight-move, inscription+rotation, word-aware, null; deterministic exhaustive).\n\n");
+    } else if (cfg.cipher_type == RKTRANS) {
+        printf("\nAttacking a running key composed with a columnar transposition (known key text; anneal the column read order).\n\n");
+    } else if (cfg.cipher_type == POSOFFSET) {
+        printf("\nAttacking a position-offset polyalphabetic cipher (periodic Vig/Beau/Porta/Autokey/Quagmire + a position-only offset; offset-aware per-column derivation, keyed alphabets annealed).\n\n");
     } else if (cfg.cipher_type == CHAOCIPHER) {
         printf("\nAttacking a Chaocipher (two sliding alphabets; each enciphered letter permutes both disks, so the substitution drifts per position). Annealing the two starting alphabets by n-gram (blind) or Lasry's aggregate-displacement-error reward (with a crib).\n\n");
     } else {
@@ -1624,14 +1960,20 @@ int main(int argc, char **argv) {
         printf("\n\nERROR: -ngramsize missing.\n\n");
         return 0;
     }
+    // Data files fall back from cwd to $COLOSSUS_DATA / the install data dir.
+    resolve_data_path(cfg.ngram_file, sizeof(cfg.ngram_file));
+    if (cfg.spaces_ngram_file[0] != '\0')
+        resolve_data_path(cfg.spaces_ngram_file, sizeof(cfg.spaces_ngram_file));
+    if (cfg.dictionary_present)
+        resolve_data_path(cfg.dictionary_file, sizeof(cfg.dictionary_file));
     if (!file_exists(cfg.ngram_file)) {
         printf("\nERROR: missing file '%s'\n", cfg.ngram_file);
         return 0;
     }
 
     // Default Dictionary Check
-    char oxford_english_words[] = "OxfordEnglishWords.txt";
-    if (!cfg.dictionary_present && file_exists(oxford_english_words)) {
+    char oxford_english_words[MAX_FILENAME_LEN] = "OxfordEnglishWords.txt";
+    if (!cfg.dictionary_present && resolve_data_path(oxford_english_words, sizeof(oxford_english_words))) {
         cfg.dictionary_present = true;
         strcpy(cfg.dictionary_file, oxford_english_words);
         if (cfg.verbose) printf("\nDefault dictionary = %s\n", cfg.dictionary_file);
@@ -2019,6 +2361,28 @@ void solve_cipher(char *ciphertext_str, char *cribtext_str, ColossusConfig *cfg,
     // (decode_cipher reproduces ord() byte-for-byte); HOMOPHONIC fills symtab with the
     // distinct ciphertext symbols and emits one symbol id per position.
     int cipher_len = decode_cipher(ciphertext_str, cfg, cipher_indices, &symtab);
+
+    // -pretrans: undo a known keyless transposition on the decoded stream (all positions, so a
+    // composite like the Z340 style -- knight-move transposition over homophonic symbols -- is
+    // reduced to its inner cipher). Off by default (bit-identical).
+    if (cfg->pretrans_present) {
+        char vname[32]; int p[4] = {0, 0, 0, 0};
+        const char *colon = strchr(cfg->pretrans_spec, ':');
+        size_t vl = colon ? (size_t) (colon - cfg->pretrans_spec) : strlen(cfg->pretrans_spec);
+        if (vl >= sizeof vname) vl = sizeof vname - 1;
+        memcpy(vname, cfg->pretrans_spec, vl); vname[vl] = '\0';
+        if (colon) sscanf(colon + 1, "%d,%d,%d,%d", &p[0], &p[1], &p[2], &p[3]);
+        int v = kt_variant_parse(vname);
+        static int perm[MAX_CIPHER_LENGTH], tmp[MAX_CIPHER_LENGTH];
+        if (v < 0 || v == KT_REVWORDS || v == KT_WORDCOL || v == KT_NULLNTH ||
+            kt_perm(v, cipher_len, p, NULL, 0, perm) != 0) {
+            printf("\n\nERROR: bad -pretrans '%s' (a transkeyless permutation variant:params valid for %d symbols).\n\n",
+                cfg->pretrans_spec, cipher_len);
+            return;
+        }
+        kt_invert(cipher_indices, cipher_len, perm, tmp);
+        memcpy(cipher_indices, tmp, sizeof(int) * (size_t) cipher_len);
+    }
 
     // Detect an all-letter cipher stream (no space/punctuation sentinels) so ngram_score
     // can skip its letters-only compaction copy. Set on the main thread here, before any
@@ -2432,6 +2796,85 @@ void solve_cipher(char *ciphertext_str, char *cribtext_str, ColossusConfig *cfg,
         // deterministic known-key decrypt when pinned, or the Turing-Welchman Bombe
         // (-bombe + crib). Heterogeneous key => its own solver, not the polyalpha pipeline.
         solve_enigma(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == ROTORMACHINE) {
+        solve_rotormachine(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == WHEEL) {
+        solve_wheel(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == DECKSTREAM) {
+        solve_deckstream(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == KEYSTREAM) {
+        solve_keystream(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == HANDCODE) {
+        solve_handcode(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == K4LIKE) {
+        solve_k4like(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == CHAOVARIANT) {
+        solve_chaovariant(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == STEPKEY) {
+        solve_stepkey(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == DYNSUB) {
+        solve_dynsub(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == MTF) {
+        solve_mtf(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == TRANSKEYLESS) {
+        solve_transkeyless(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == RKTRANS) {
+        solve_rktrans(ciphertext_str, cribtext_str, cfg, shared,
+            cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
+        return ;
+    }
+
+    if (cfg->cipher_type == POSOFFSET) {
+        // Periodic polyalphabetic + a position-only offset (cipher-generator family).
+        solve_posoffset(ciphertext_str, cribtext_str, cfg, shared,
             cipher_indices, cipher_len, crib_indices, crib_positions, n_cribs, result);
         return ;
     }

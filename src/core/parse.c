@@ -38,6 +38,9 @@ int parse_cipher_type(const char *arg) {
 
     // Quagmire III
     if (str_eq(arg, "q3") || str_eq(arg, "quag3") || str_eq(arg, "quagmire3")) return QUAGMIRE_3;
+    // Keyed Gronsfeld (cipher-generator "cipher wheel"): digit shifts along ONE keyed alphabet --
+    // a Quagmire III whose shifts are restricted to 0..9, so the Q3 search is a superset.
+    if (str_eq(arg, "keyedgronsfeld") || str_eq(arg, "gronsfeld-keyed")) return QUAGMIRE_3;
 
     // Quagmire IV
     if (str_eq(arg, "q4") || str_eq(arg, "quag4") || str_eq(arg, "quagmire4")) return QUAGMIRE_4;
@@ -225,6 +228,33 @@ int parse_cipher_type(const char *arg) {
 
     // Chaocipher (two sliding alphabets permuted after each enciphered letter).
     if (str_eq(arg, "chaocipher") || str_eq(arg, "chao")) return CHAOCIPHER;
+    if (str_eq(arg, "posoffset") || str_eq(arg, "position-offset") || str_eq(arg, "poff"))
+        return POSOFFSET;
+    if (str_eq(arg, "rktrans") || str_eq(arg, "rk-trans") || str_eq(arg, "runningkey-transposition"))
+        return RKTRANS;
+    if (str_eq(arg, "transkeyless") || str_eq(arg, "keyless") || str_eq(arg, "tkl"))
+        return TRANSKEYLESS;
+    if (str_eq(arg, "mtf") || str_eq(arg, "mtb") || str_eq(arg, "move-to-front") || str_eq(arg, "move-to-back"))
+        return MTF;
+    if (str_eq(arg, "dynsub") || str_eq(arg, "dynamic-substitution") || str_eq(arg, "ritter"))
+        return DYNSUB;
+    if (str_eq(arg, "stepkey") || str_eq(arg, "stepshift") || str_eq(arg, "sk"))
+        return STEPKEY;
+    if (str_eq(arg, "chaovariant") || str_eq(arg, "chao-variant") || str_eq(arg, "chaov"))
+        return CHAOVARIANT;
+    if (str_eq(arg, "keystream") || str_eq(arg, "ks") || str_eq(arg, "additive-keystream"))
+        return KEYSTREAM;
+    if (str_eq(arg, "deckstream") || str_eq(arg, "solitaire") || str_eq(arg, "deck") || str_eq(arg, "mirdek"))
+        return DECKSTREAM;
+    if (str_eq(arg, "wheel") || str_eq(arg, "rotor") || str_eq(arg, "kryha") || str_eq(arg, "lc4"))
+        return WHEEL;
+    if (str_eq(arg, "rotormachine") || str_eq(arg, "typex") || str_eq(arg, "m209") || str_eq(arg, "sigaba"))
+        return ROTORMACHINE;
+    if (str_eq(arg, "k4like") || str_eq(arg, "k4-like") || str_eq(arg, "k4l") || strncmp(arg, "k4l_", 4) == 0)
+        return K4LIKE;
+    if (str_eq(arg, "handcode") || str_eq(arg, "hand") || str_eq(arg, "alberti") || str_eq(arg, "twolinepair") ||
+        str_eq(arg, "dummygroups") || str_eq(arg, "bookcipher"))
+        return HANDCODE;
 
     // Pair-merge / two-stream unit transposition (the "jarl" grid cipher).
     if (str_eq(arg, "pairmerge") || str_eq(arg, "pair-merge") || str_eq(arg, "twostream") ||
@@ -297,7 +327,9 @@ int parse_cipher_type(const char *arg) {
 
     // Patristocrat (the same monoalphabetic substitution without word divisions; 5-letter groups).
     if (str_eq(arg, "patristocrat") || str_eq(arg, "patrist") || str_eq(arg, "patri") ||
-        str_eq(arg, "pat"))
+        str_eq(arg, "pat") ||
+        // cipher-generator "Keyword Substitution": a keyword-mixed monoalphabet, solid letters.
+        str_eq(arg, "keywordsub") || str_eq(arg, "keyword-substitution") || str_eq(arg, "simplesub"))
         return PATRISTOCRAT;
 
     // Tridigital (keyed 3x10 block; digit-per-letter with a word-separator digit).
@@ -326,7 +358,8 @@ int parse_cipher_type(const char *arg) {
         return KEY_PHRASE;
 
     // Affine (monoalphabetic C = a*P + b mod 26; 312-key exhaustive).
-    if (str_eq(arg, "affine") || str_eq(arg, "af"))
+    // Caesar (a = 1) and Atbash (a = 25, b = 25) are affine keys, so the 312-key exhaustive covers them.
+    if (str_eq(arg, "affine") || str_eq(arg, "af") || str_eq(arg, "caesar") || str_eq(arg, "atbash"))
         return AFFINE;
 
     // Layered (Paradigm): outer Quagmire III o inner columnar transposition.
@@ -457,6 +490,19 @@ const char *cipher_type_name(int type) {
         case COMPRESSOCRAT:           return "Compressocrat";
         case ENIGMA:                  return "Enigma";
         case CHAOCIPHER:              return "Chaocipher";
+        case POSOFFSET:               return "Position-offset polyalphabetic";
+        case RKTRANS:                 return "Running key + columnar transposition";
+        case TRANSKEYLESS:            return "Keyless / small-parameter transpositions";
+        case MTF:                     return "Move-to-front / move-to-back substitution";
+        case DYNSUB:                  return "Dynamic substitution (Ritter)";
+        case STEPKEY:                 return "Position-/text-keyed shift ciphers";
+        case CHAOVARIANT:             return "Chaocipher variants (generic machine)";
+        case KEYSTREAM:               return "Additive keystream (pi/e, LCG, lagged Fibonacci, Rule 30)";
+        case DECKSTREAM:              return "Deck / state ciphers (Solitaire, Mirdek, RC4/Spritz-26)";
+        case WHEEL:                   return "Small stepping machines (single rotor, Kryha, LC4)";
+        case ROTORMACHINE:            return "Rotor / pin-and-lug machines (Typex, M-209, SIGABA)";
+        case K4LIKE:                  return "K4-like layered schemes (generator pipelines)";
+        case HANDCODE:                return "Hand systems (Alberti, Two-Line Pair, dummy groups, book cipher)";
         case PAIR_MERGE:              return "Pair-merge (two-stream unit) transposition";
         default:                      return NULL;
     }
@@ -473,7 +519,7 @@ const char *cipher_type_aliases(int type) {
         case VIGENERE:                return "vig, vigenere";
         case QUAGMIRE_1:              return "q1, quag1, quagmire1";
         case QUAGMIRE_2:              return "q2, quag2, quagmire2";
-        case QUAGMIRE_3:              return "q3, quag3, quagmire3";
+        case QUAGMIRE_3:              return "q3, quag3, quagmire3, keyedgronsfeld";
         case QUAGMIRE_4:              return "q4, quag4, quagmire4";
         case BEAUFORT:                return "beau, beaufort";
         case PORTA:                   return "porta";
@@ -552,14 +598,14 @@ const char *cipher_type_aliases(int type) {
         case RAGBABY:                 return "ragbaby, rag";
         case MONOME_DINOME:           return "monome-dinome, monome, mono-dinome, md";
         case ARISTOCRAT:              return "aristocrat, arist, aris";
-        case PATRISTOCRAT:            return "patristocrat, patrist, patri, pat";
+        case PATRISTOCRAT:            return "patristocrat, patrist, patri, pat, keywordsub";
         case TRIDIGITAL:              return "tridigital, tridigit, tridig, td";
         case CHECKERBOARD:            return "checkerboard, checker, cb";
         case SEQUENCE_TRANSPOSITION:  return "sequence-transposition, seqtrans, st";
         case GRANDPRE:                return "grandpre, gp";
         case SYLLABARY:               return "syllabary, syll, sy";
         case KEY_PHRASE:              return "keyphrase, key-phrase, kp";
-        case AFFINE:                  return "affine, af";
+        case AFFINE:                  return "affine, af, caesar, atbash";
         case QUAG_TRANS:              return "quagtrans, qtrans, quag-trans";
         case HILL_QUAG:               return "hillquag, hill-quag, hq";
         case RUNNING_KEY:             return "running-key, runningkey, rk";
@@ -567,6 +613,19 @@ const char *cipher_type_aliases(int type) {
         case COMPRESSOCRAT:           return "compressocrat, compress, comp";
         case ENIGMA:                  return "enigma, enig";
         case CHAOCIPHER:              return "chaocipher, chao";
+        case POSOFFSET:               return "posoffset, position-offset, poff";
+        case RKTRANS:                 return "rktrans, rk-trans, runningkey-transposition";
+        case TRANSKEYLESS:            return "transkeyless, keyless, tkl";
+        case MTF:                     return "mtf, mtb, move-to-front, move-to-back";
+        case DYNSUB:                  return "dynsub, dynamic-substitution, ritter";
+        case STEPKEY:                 return "stepkey, stepshift, sk";
+        case CHAOVARIANT:             return "chaovariant, chao-variant, chaov";
+        case KEYSTREAM:               return "keystream, ks, additive-keystream";
+        case DECKSTREAM:              return "deckstream, solitaire, deck, mirdek";
+        case WHEEL:                   return "wheel, rotor, kryha, lc4";
+        case ROTORMACHINE:            return "rotormachine, typex, m209, sigaba";
+        case K4LIKE:                  return "k4like, k4-like, k4l, k4l_<scheme>";
+        case HANDCODE:                return "handcode, hand, alberti, twolinepair, dummygroups, bookcipher";
         case PAIR_MERGE:              return "pairmerge, pair-merge, twostream, jarl";
         default:                      return NULL;
     }

@@ -113,6 +113,62 @@ static void test_edges(void) {
     CHECK(1, "length-0 no-op");
 }
 
+// Running Key I-IV (Quagmire tableaux): byte-for-byte KATs against David Oranchak's cipher
+// generator (running_key1..4; keyword KRYPTOS, keyword2 PALIMPSEST for IV), plus round trips and
+// crib key-forcing on random keyed alphabets.
+static void kw_alpha(const char *kw, int out[26]) {
+    int used[26] = {0}, w = 0;
+    for (const char *p = kw; *p; p++) { int c = *p - 'A'; if (!used[c]) { used[c] = 1; out[w++] = c; } }
+    for (int c = 0; c < 26; c++) if (!used[c]) out[w++] = c;
+}
+
+static void test_quagmire_families(void) {
+    const char *PT = "BETWEENSUBTLESHADINGANDTHEABSENCEOFLI";
+    const char *KT = "ITWASTOTALLYINVISIBLEHOWSTHATPOSSIBLE";
+    const char *CT[4] = {
+        "JXTQWXASOMIIMMCIVQNRETRTZXHBSTAUWGGVM",   // Running Key I
+        "JBJPDBMVRMDGNEPICWUWERBJGBHBVAMBDPGYN",   // Running Key II
+        "WIRTLIXDYZUNKZDVJTRTMAIRQIUIDHXILQQBK",   // Running Key III
+        "FQPYNQDHWDEKJWCDKQAKHEAPRQUCHFDJNBURV",   // Running Key IV
+    };
+    int n = (int) strlen(PT), pt[64], kt[64], ct[64], back[64];
+    for (int i = 0; i < n; i++) { pt[i] = PT[i] - 'A'; kt[i] = KT[i] - 'A'; }
+    int K[26], P2[26], ID[26];
+    kw_alpha("KRYPTOS", K); kw_alpha("PALIMPSEST", P2);
+    for (int i = 0; i < 26; i++) ID[i] = i;
+    for (int kind = 1; kind <= 4; kind++) {
+        const int *AP = (kind == 2) ? ID : K;
+        const int *AC = (kind == 1) ? ID : (kind == 4) ? P2 : K;
+        rk_set_quag_alphabets(AP, AC);
+        int fam = RK_Q1 + kind - 1;
+        running_key_encrypt(ct, pt, n, kt, fam);
+        char got[64]; for (int i = 0; i < n; i++) got[i] = 'A' + ct[i]; got[n] = 0;
+        CHECK(!strcmp(got, CT[kind - 1]), "Running Key %d KAT\n  want %s\n  got  %s", kind, CT[kind - 1], got);
+        running_key_decrypt(back, ct, n, kt, fam);
+        int ok = 1; for (int i = 0; i < n; i++) if (back[i] != pt[i]) ok = 0;
+        CHECK(ok, "Running Key %d decrypt", kind);
+        // rkq_decode (explicit alphabets) agrees with the table-driven family.
+        int APinv[26], ACinv[26];
+        for (int i = 0; i < 26; i++) { APinv[AP[i]] = i; ACinv[AC[i]] = i; }
+        ok = 1; for (int i = 0; i < n; i++) if (rkq_decode(ct[i], kt[i], kind, AP, APinv, ACinv) != pt[i]) ok = 0;
+        CHECK(ok, "rkq_decode agrees with family %d", kind);
+    }
+    // Random keyed alphabets: round trip + crib key forcing for every family.
+    for (int trial = 0; trial < 200; trial++) {
+        int AP[26], AC[26];
+        for (int i = 0; i < 26; i++) AP[i] = AC[i] = i;
+        for (int i = 25; i > 0; i--) { int j = rand_int(0, i + 1), t = AP[i]; AP[i] = AP[j]; AP[j] = t; }
+        for (int i = 25; i > 0; i--) { int j = rand_int(0, i + 1), t = AC[i]; AC[i] = AC[j]; AC[j] = t; }
+        rk_set_quag_alphabets(AP, AC);
+        int fam = RK_Q1 + trial % 4;
+        int p = rand_int(0, 26), k = rand_int(0, 26);
+        int c = rk_encode_char(p, k, fam);
+        CHECK(rk_decode_char(c, k, fam) == p, "keyed round trip fam %d", fam);
+        int fk = rk_key_from_pt(c, p, fam);
+        CHECK(rk_decode_char(c, fk, fam) == p, "keyed crib forcing fam %d", fam);
+    }
+}
+
 int main(void) {
     seed_rand(20260824u);
     init_alphabet(NULL);
@@ -123,6 +179,7 @@ int main(void) {
     test_key_from_pt();
     test_family_conventions();
     test_edges();
+    test_quagmire_families();
 
     printf("\n%d checks, %d failures\n", checks, failures);
     if (failures) { printf("TESTS FAILED\n"); return 1; }

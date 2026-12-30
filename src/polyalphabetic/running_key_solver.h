@@ -30,4 +30,8 @@ void solve_running_key(char *ciphertext_str, char *cribtext_str,
 double rk_beam_warmstart(const int cipher[], int n, int family,
     const float *ngram, int ngram_size, int beam_width, int key_out[]);
 
+// Load a running-key TEXT file (letters only, uppercased) into out[] as indices; returns the
+// number of letters read (<= cap), or -1 if the file cannot be opened. Shared with rktrans.
+int rk_load_key(const char *filename, int out[], int cap);
+
 #endif

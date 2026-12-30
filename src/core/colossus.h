@@ -128,7 +128,34 @@ typedef struct CribDrag {
 
 #define PAIR_MERGE         97  // Pair-merge / two-stream unit transposition ("jarl"): plaintext units (pairs) dealt in order to two row-streams of a grid, each read column-major or row-major; no key -- exact Viterbi merge of the two streams under a space-inclusive n-gram + dictionary score, sweeping row splits / reading orders / unit sizes
 
-#define N_CIPHER_TYPES     98   // number of real cipher-type codes (0..97 inclusive)
+// --- Types ported from David Oranchak's cipher generator (doranchak/kryptos cipher-generator) ---
+#define POSOFFSET          98  // Position-offset polyalphabetic (generator "Position Offset: ..."): Vig/Beau/Porta/Autokey/Quagmire I-IV + a position-only offset O(n)=sum c*(n mod m) at ct/pt/key; 14 schemes (-posbase/-offsetplace); offset known (-posoffset) or searched (offset-removed IoC ranking)
+
+#define RKTRANS            99  // Running key + columnar transposition in either order (generator "Running Key + Transposition" / "Transposition + Running Key"); KNOWN key text, anneal the column read order; -rkorder rt|tr
+
+#define TRANSKEYLESS      100  // Keyless / small-parameter transpositions (generator): skip, reverse, pair swap, faro, Josephus, routes, scytales, Z340 knight-move, K3 inscription+rotation, reversed words, per-word columnar, null every n-th; deterministic exhaustive; -transvariant
+
+#define MTF               101  // Move-to-Front / Move-to-Back substitution (generator): self-organising keyed list; REDUCED EXACTLY to a Patristocrat (straight-alphabet decode = monoalphabetic image); -mtfmode front|back
+
+#define DYNSUB            102  // Dynamic Substitution (Ritter, generator): keyed table, used entry swapped with a cycling confusion-keyword position after every letter; known-key, constructive KPA (crib prefix + known confusion), blind/crib anneal (smooth: ~97% @200)
+
+#define STEPKEY           103  // Position-/text-keyed shifts (generator): progressive Caesar, Fibonacci shift, word-length Caesar, delta, neighbour sum, beat (two gears), progressive step (keyed + drift), parity (Thue-Morse two tables), seeded noise (mulberry32, 2^31 scan); -stepvariant
+
+#define CHAOVARIANT       104  // Chaocipher variants (generator, 26 incl. Byrne): generic two-disk machine spec + compositions (cascade, Vigenere pre/post, progressive, OFB, single wheel); generalised constructive KPA (crib prefix), blind anneal (needle); -chaovariant
+
+#define KEYSTREAM         105  // Additive keystream ciphers (generator "looks like Chaocipher"): transcendental pi/e (exhaustive), LCG (crib-driven), lagged-Fibonacci autokey (exhaustive/annealed primer), Rule 30 (keyword dictionary); -ksvariant
+
+#define DECKSTREAM        106  // Passphrase-keyed deck/state ciphers (generator): Solitaire + 18 variants, deck successor, Mirdek (+no IV), RC4/Spritz on 26 letters; known passphrase or threaded dictionary attack (words / word pairs, crib filter); -deckvariant
+
+#define WHEEL             107  // Small stepping machines (generator): single rotor (free-wiring anneal, start absorbed), Kryha (alphabet anneal given its step sequence), LC4/ElsieFour (known-key decrypt); -wheelvariant
+
+#define ROTORMACHINE      108  // Rotor / pin-and-lug machines (generator): Typex (known key; 26^5 start search), M-209 (known key; known-plaintext pins+lugs anneal), SIGABA (known key); -rmvariant, -machinekey
+
+#define K4LIKE            109  // K4-like layered schemes (generator, 41 ids): grid autokeys / repeating keys / row steps / routes / columns / 2x13 fractionation / vertical-pair Hill+Slidefair / MTF pipelines; generic pipeline anneal, W swept; -k4variant, -machinekey partial keys
+
+#define HANDCODE          110  // Hand systems (generator collection): Alberti disk (one-permutation anneal over the capitals' shifts), Two-Line Pair (keyless), dummy groups (exhaustive removal), book cipher (known book); -hcvariant
+
+#define N_CIPHER_TYPES    111   // number of real cipher-type codes (0..110 inclusive)
 #define TYPE_ALL         1000   // sentinel for "-type all": sweep every plausible type
 
 // Baconian grouping mode (-baconmode / cfg.bacon_mode): which cover unit is one a/b symbol.
@@ -281,6 +308,11 @@ static inline int progkey_base_decrypt(int c, int k, int base) {
 #define MAX_SYMBOLS    512      // distinct ciphertext symbols a homophonic cipher may use
 #define MAX_TOKEN_LEN  16       // longest surface form of one ciphertext symbol token
 #define MAX_FILENAME_LEN 4096   // must hold absolute paths; main() strcpy's CLI args in unbounded
+// Install data dir searched (after cwd and $COLOSSUS_DATA) for relative n-gram /
+// dictionary paths; the makefile passes -DCOLOSSUS_DATADIR=\"$(DATADIR)\".
+#ifndef COLOSSUS_DATADIR
+#define COLOSSUS_DATADIR "/usr/local/share/colossus"
+#endif
 #define MAX_KEYWORD_LEN 26
 #define MAX_CYCLEWORD_LEN 300
 #define MAX_NGRAM_SIZE 8
@@ -487,6 +519,20 @@ typedef struct {
     int stream_order;    // PAIR_MERGE: stream reading order, PM_ORDER_COL/ROW/BOTH (default BOTH)
     double word_penalty; // PAIR_MERGE: log10 penalty per completed non-dictionary word (0 = off; default 4.3)
 
+    // POSOFFSET (position-offset polyalphabetics). posoff_base / posoff_place = -1 sweep all.
+    char posoff_str[64];       // -posoffset "+5-12": the known offset term string
+    bool posoff_present;
+    char posoff_moduli[64];    // -posmoduli "5,12": pin the moduli, sweep signs/origins
+    bool posoff_moduli_present;
+    int  posoff_origin;        // -posorigin N (n of the first letter); default: try 0 and 1
+    bool posoff_origin_present;
+    int  posoff_base;          // -posbase vig|beau|porta|auto|q1..q4 (POFF_BASE_*), -1 = all
+    int  posoff_place;         // -offsetplace ct|pt|key (POFF_PLACE_*), -1 = all
+    int  posoff_maxterms;      // -posmaxterms: terms per candidate offset when searching (default 2)
+    int  posoff_maxmod;        // -posmaxmod: largest candidate modulus (default 20)
+    int  posoff_topk;          // -postopk: ranked (offset, P) pairs kept per decoupled scheme (default 48)
+    bool posoff_exhaustive;    // -posexhaustive: enumerate the non-decoupled schemes over every candidate
+
     // Nicodemus block height (rows per block). block_height > 0 pins a single height;
     // 0 => sweep [2 .. max_block_height]. max_block_height 0 => default top of the sweep.
     int block_height;
@@ -518,6 +564,45 @@ typedef struct {
     bool runningkey_present;
     char runningkey_file[MAX_FILENAME_LEN];
     bool runningkey_independent;
+    int  rk_quag;                   // -rkquag 1..4: Running Key I-IV (Quagmire tableau); 0 = off
+    int  rk_order;                  // RKTRANS -rkorder: 0 = RT (key then transpose), 1 = TR, -1 = both
+    int  kt_variant;                // TRANSKEYLESS -transvariant (KT_*), -1 = every variant
+    char dyn_confusion[64];         // DYNSUB -dynconfusion WORD: the known confusion keyword
+    bool dyn_confusion_present;
+    int  chm_variant;               // CHAOVARIANT -chaovariant (index into CHM_VARIANTS), -1 = unset
+    int  chm_cut, chm_read, chm_period, chm_seed;   // keyed params (0/-1 = unknown: swept in KPA)
+    char chm_splices[64], chm_rot[64], chm_keyword[64];
+    long chm_kpa_nodes;             // -kpanodes: chaovariant KPA DFS node cap (0 = default 3e7)
+    int  rm_variant;                // ROTORMACHINE -rmvariant (RM_*), -1 = unset
+    char rm_keyfile[MAX_FILENAME_LEN];  // -machinekey: name=value key file
+    bool rm_typexsearch;            // -typexsearch: search Typex start positions
+    int  k4_variant;                // K4LIKE -k4variant (index into K4L_SCHEMES), -1 = unset
+    int  k4_width;                  // K4LIKE -gridwidth: pin the grid width W (0 = sweep 5..9)
+    bool k4_nhc_cli;                // -nhillclimbs given on the CLI (k4like then does not rescale it)
+    char k4_alphs[512];
+    int  hc_variant;                // HANDCODE -hcvariant (HC_*), -1 = unset
+    char hc_bookfile[MAX_FILENAME_LEN];  // -bookfile: the book cipher's key text
+    char hc_dummypos[128];          // -dummypositions 3,8: known dummy group numbers
+    int  hc_dummymax;               // -dummymax: most dummy groups searched (default 3)             // K4LIKE -k4alphs: candidate alphabet keywords (comma list; empty = straight)
+    int  wh_variant;                // WHEEL -wheelvariant (WH_*), -1 = unset
+    char wh_kryhasteps[128];        // -kryhasteps 3-1-4-...: Kryha stepping sequence
+    char wh_lc4state[64], wh_lc4nonce[64];  // -lc4state / -lc4nonce: LC4 key
+    int  dk_variant;                // DECKSTREAM -deckvariant, -1 = unset
+    char dk_pass[256];              // -deckpass: known passphrase
+    bool dk_pairs;                  // -deckpairs: also try two-word passphrases
+    int  dk_minlen, dk_maxlen;      // -deckminlen/-deckmaxlen: pair word lengths (default 6..10)
+    int  dk_spritz_w;               // -spritzw: known Spritz step (known-key mode)
+    int  ks_variant;                // KEYSTREAM -ksvariant (KS_*), -1 = unset
+    long ks_lcgmod;                 // -lcgmod: LCG modulus (default 10000)
+    int  ks_r30maxstart;            // -r30maxstart: Rule 30 warm-up starts scanned (default 500)
+    char ks_transdigits[MAX_FILENAME_LEN];  // -transdigits: replacement pi/e digit file
+    char ks_keywordfile[MAX_FILENAME_LEN];  // -keywordfile: keyword list for dictionary attacks
+    int  sk_variant;                // STEPKEY -stepvariant (SK_*), -1 = all except noise
+    uint32_t sk_noise_lo, sk_noise_hi; // STEPKEY noise: seed scan range (default 1..2^31-2)
+    int  mtf_mode;                  // MTF -mtfmode: 0 = front, 1 = back, -1 = pick by IoC
+    int  token_width;               // -tokenwidth W: homophonic symbol stream cut into fixed W-char tokens (0 = per char)
+    char pretrans_spec[64];         // -pretrans variant:p0,p1,..: undo a known keyless transposition before solving
+    bool pretrans_present;
 
     // Baconian (BACONIAN): the concealment grouping mode (-baconmode). BAC_MODE_AUTO
     // (default) sweeps both per-letter and per-word; BAC_MODE_LETTER / BAC_MODE_WORD pin one.
@@ -1508,6 +1593,7 @@ static inline int index_to_char(int idx) {
 float index_of_coincidence(int plaintext[], int len);
 void tally(int plaintext[], int len, int frequencies[], int n_frequencies);
 bool file_exists(const char * filename);
+bool resolve_data_path(char *path, size_t n);
 void vec_copy(int src[], int dest[], int len);
 int int_pow(int base, int exp);
 
