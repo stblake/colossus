@@ -92,6 +92,182 @@ static int engine_plan_threads(int n_threads, int n_restarts, bool deterministic
     return T;
 }
 
+// =====================================================================
+//  Warm start (successive halving, -halving)
+// =====================================================================
+//
+// When run_solver's successive halving re-runs a SURVIVING config at a later rung, it
+// hands the config's best state so far to run_one_config through this file-static
+// slot (set on the main thread before the call, read-only during it, cleared after).
+// The global best is pre-seeded with it, so a rung can never return a worse state
+// than the config already had; and the generic / incremental restart ranges start
+// with it as their "best", so backtracking (and -kick) resume from it instead of the
+// search starting cold. PSO and PT only take the pre-seeded global best. With
+// -halving off the slot is never set and every driver runs exactly as before.
+typedef struct {
+    bool have;
+    SolverState state;
+    int decrypted[MAX_CIPHER_LENGTH];
+    double score;
+} EngineWarm;
+static EngineWarm g_warm;
+
+// Reset a driver's shared global best, pre-seeding it with the warm state if any.
+static void engine_gb_init(const CipherModel *m, const SolverConfig *cfg_c,
+                           const SolverCtx *ctx, EngineGlobalBest *gb) {
+    gb->have = false; gb->score = 0.0;
+    if (!g_warm.have) return;
+    gb->have = true;
+    gb->score = g_warm.score;
+    m->copy_state(cfg_c, &g_warm.state, &gb->state);
+    vec_copy(g_warm.decrypted, gb->decrypted, ctx->cipher_len);
+}
+
+// =====================================================================
+//  Annealing schedule + automatic temperature calibration (-autotemp)
+// =====================================================================
+//
+// Every type's score lives on its own scale (reward-only log(1+count) sums, mean
+// log10 probabilities, model score_adjust terms...), so a fixed init_temp is only
+// right for the type it was tuned on -- hence the hand-tuned temperatures in the
+// SearchDefaults registry. -autotemp measures the SCALE instead, per config, through
+// nothing but the model hooks (seed / perturb / decrypt), so it is cipher-agnostic:
+// draw random seed states, apply one perturb() to each, collect the WORSENING deltas,
+// and set T0 so the median worsening move is accepted with probability
+// auto_temp_accept:  T0 = median|d| / -ln(p0).
+//
+// The FLOOR keeps the configured cooling RANGE: Tmin = T0 * (min_temp / init_temp)
+// (100x by default). Calibrating Tmin from move deltas near a greedy local optimum
+// was tried first and failed badly (Playfair 97.5% -> 9.7%, homophonic 99.9% ->
+// 64.9%): near a good state the typical worsening move is LARGE (there is more
+// English to break), so a median-based floor came out 8-100x too warm and the search
+// never froze. The configured ratio encodes "how many decades to cool"; the
+// calibration supplies only the score scale.
+//
+// Calibration runs on the calling (main) thread BEFORE the restart split, so a run
+// stays deterministic per (seed, -nthreads). Explicit -inittemp / -mintemp /
+// -coolingrate win over the calibrated value. With -autotemp off nothing here draws
+// from the RNG and the schedule is computed exactly as before (bit-identical).
+
+#define AUTOTEMP_RAND_PAIRS 200   // random (seed, one-move) samples for T0
+
+static int cmp_double_asc(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static double median_of(double *v, int n) {
+    qsort(v, (size_t)n, sizeof *v, cmp_double_asc);
+    return (n & 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+// Measure the model's move-delta scale for this config and write a calibrated start
+// temperature. Returns false (output untouched) if no worsening move was observed (a
+// flat or degenerate landscape), in which case the caller keeps cfg's.
+static bool engine_calibrate_t0(const CipherModel *m, SolverCtx *ctx,
+                                const SolverConfig *cfg_c, double *t0_out, int *n_out) {
+    ColossusConfig *cfg = ctx->cfg;
+    static SolverState a, b;
+    static int dec[MAX_CIPHER_LENGTH];
+    static double d[AUTOTEMP_RAND_PAIRS];
+
+    // Keep the probe to <= ~5% of this config's search budget (floor 30 pairs), so
+    // -autotemp stays negligible even on short schedules / many-config sweeps.
+    int n_rand = AUTOTEMP_RAND_PAIRS;
+    double budget = (double)(cfg->n_restarts > 0 ? cfg->n_restarts : 1) *
+                    (double)(cfg->n_hill_climbs > 0 ? cfg->n_hill_climbs : 1);
+    if (2.0 * n_rand > 0.05 * budget) {
+        n_rand = (int)(0.025 * budget);
+        if (n_rand < 30) n_rand = 30;
+    }
+
+    double adjust, s_a, s_b;
+    bool fp;
+    int n = 0;
+    for (int i = 0; i < n_rand; i++) {
+        m->seed(ctx, cfg_c, &a);
+        adjust = 0.0;
+        m->decrypt(ctx, cfg_c, &a, dec, &adjust);
+        s_a = engine_score(ctx, dec, adjust);
+        m->copy_state(cfg_c, &a, &b);
+        fp = true;
+        m->perturb(ctx, cfg_c, &b, &fp);
+        adjust = 0.0;
+        m->decrypt(ctx, cfg_c, &b, dec, &adjust);
+        s_b = engine_score(ctx, dec, adjust);
+        if (s_b < s_a) d[n++] = s_a - s_b;
+    }
+    *n_out = n;
+    if (n == 0) return false;
+
+    double p0 = cfg->auto_temp_accept;
+    if (!(p0 > 0.0 && p0 < 1.0)) p0 = 0.5;
+    double t0 = median_of(d, n) / -log(p0);
+    if (!(t0 > 0.0)) return false;
+    *t0_out = t0;
+    return true;
+}
+
+// The annealing schedule for one config: start temperature + per-step geometric
+// cooling. Without -autotemp (or off the anneal shape) this is exactly the original
+// inline computation. With it, the calibrated T0 replaces cfg's (unless -inittemp
+// was given) and the floor keeps cfg's min/init ratio (unless -mintemp was given).
+static void engine_temps(const CipherModel *m, SolverCtx *ctx, const SolverConfig *cfg_c,
+                         SearchShape shape, double *t0_out, double *tmin_out) {
+    ColossusConfig *cfg = ctx->cfg;
+    double t0 = cfg->init_temp, tmin = cfg->min_temp;
+
+    if (cfg->auto_temp && shape == SHAPE_ANNEAL) {
+        double ct0 = 0.0;
+        int n = 0;
+        bool ok = engine_calibrate_t0(m, ctx, cfg_c, &ct0, &n);
+        if (ok && !cfg->init_temp_cli) {
+            if (!cfg->min_temp_cli && cfg->init_temp > 0.0)
+                tmin = ct0 * (cfg->min_temp / cfg->init_temp);
+            t0 = ct0;
+        }
+        if (cfg->verbose)
+            printf("autotemp [period %d]: inittemp %.6g  mintemp %.6g  (%d worsening samples)\n",
+                   cfg_c->period, t0, tmin, n);
+    }
+    *t0_out = t0; *tmin_out = tmin;
+}
+
+static void engine_schedule(const CipherModel *m, SolverCtx *ctx, const SolverConfig *cfg_c,
+                            SearchShape shape, double *temp_start, double *cooling) {
+    ColossusConfig *cfg = ctx->cfg;
+    double t0, tmin;
+    engine_temps(m, ctx, cfg_c, shape, &t0, &tmin);
+
+    *temp_start = t0;
+    if (cfg->cooling_rate > 0.0) {
+        *cooling = cfg->cooling_rate;
+    } else {
+        *cooling = 1.0;
+        if (cfg->n_hill_climbs > 1)
+            *cooling = pow(tmin / t0, 1.0 / (double)(cfg->n_hill_climbs - 1));
+    }
+}
+
+// =====================================================================
+//  Iterated-local-search kick (-kick K)
+// =====================================================================
+//
+// Backtracking resumes a restart from the worker's best state exactly; a fresh seed
+// throws it away. A kick sits between the two: copy the best state and apply 1..K
+// random perturb() moves (accepted unconditionally), so the restart begins NEAR the
+// best basin but off its exact point -- the classic iterated-local-search
+// perturbation, built only from the model's own move operator (cipher-agnostic).
+// Kicks come from the worker's OWN best (not the shared global best) so a run stays
+// deterministic per (seed, -nthreads) and threads keep exploring separate regions.
+static void engine_kick(const CipherModel *m, const SolverCtx *ctx, const SolverConfig *cfg_c,
+                        const SolverState *best, SolverState *out) {
+    m->copy_state(cfg_c, best, out);
+    int k = 1 + rand_int(0, ctx->cfg->kick_max);
+    bool fp = true;
+    for (int i = 0; i < k; i++) m->perturb(ctx, cfg_c, out, &fp);
+}
+
 // Incremental variant of run_one_config (same restart / annealing / backtrack /
 // best-tracking skeleton) for models that supply the score_neighbor/commit/sync
 // hooks. The current state's decryption (cur_dec) is kept live; each neighbour is
@@ -109,6 +285,11 @@ static void inc_restart_range(const CipherModel *m, SolverCtx *ctx,
     ColossusConfig *cfg = ctx->cfg;
     double best_score = 0.0, cur_score, loc_score, adjust;
     bool have_best = false, force_primary = true, done = false;
+    if (g_warm.have) {   // successive-halving survivor: resume from its best so far
+        m->copy_state(cfg_c, &g_warm.state, &ws->best);
+        vec_copy(g_warm.decrypted, ws->best_dec, ctx->cipher_len);
+        best_score = g_warm.score; have_best = true;
+    }
 
     EngineStats st;
     memset(&st, 0, sizeof st);
@@ -117,7 +298,13 @@ static void inc_restart_range(const CipherModel *m, SolverCtx *ctx,
     for (int rs = rs_begin; rs < rs_end && !done; rs++) {
         st.n_restarts = rs;
 
-        if (have_best && frand() < cfg->backtracking_probability) {
+        if (have_best && cfg->kick_max > 0 && frand() < cfg->kick_prob) {
+            engine_kick(m, ctx, cfg_c, &ws->best, &ws->cur);
+            adjust = 0.0;
+            m->decrypt(ctx, cfg_c, &ws->cur, ws->cur_dec, &adjust);
+            cur_score = engine_score(ctx, ws->cur_dec, adjust);
+            st.n_kicks++;
+        } else if (have_best && frand() < cfg->backtracking_probability) {
             m->copy_state(cfg_c, &ws->best, &ws->cur);
             vec_copy(ws->best_dec, ws->cur_dec, ctx->cipher_len);
             cur_score = best_score;
@@ -204,18 +391,11 @@ static double run_one_config_incremental(const CipherModel *m, SolverCtx *ctx,
     else if (cfg->method == METHOD_ANNEAL) shape = SHAPE_ANNEAL;
     bool deterministic = (shape == SHAPE_DETERMINISTIC);
 
-    double temp_start = cfg->init_temp;
-    double cooling;
-    if (cfg->cooling_rate > 0.0) {
-        cooling = cfg->cooling_rate;
-    } else {
-        cooling = 1.0;
-        if (cfg->n_hill_climbs > 1)
-            cooling = pow(cfg->min_temp / temp_start, 1.0 / (double)(cfg->n_hill_climbs - 1));
-    }
+    double temp_start, cooling;
+    engine_schedule(m, ctx, cfg_c, shape, &temp_start, &cooling);
 
     static EngineGlobalBest gb;
-    gb.have = false; gb.score = 0.0;
+    engine_gb_init(m, cfg_c, ctx, &gb);
 
     int T = engine_plan_threads(cfg->n_threads, cfg->n_restarts, deterministic);
     if (T <= 1 || !m->scratch_clone || !m->scratch_free) {
@@ -474,7 +654,7 @@ static double run_one_config_pso(const CipherModel *m, SolverCtx *ctx,
     int refine = cfg->refine_steps < 0 ? 0 : cfg->refine_steps;
 
     static EngineGlobalBest gb;
-    gb.have = false; gb.score = 0.0;
+    engine_gb_init(m, cfg_c, ctx, &gb);
 
     // PSO is never a model default (reached only via -method pso), so shape is PSO,
     // never deterministic -> the restart split is purely over swarm relaunches.
@@ -535,6 +715,10 @@ static void gen_restart_range(const CipherModel *m, SolverCtx *ctx,
     ColossusConfig *cfg = ctx->cfg;
     double best_score = 0.0, cur_score, loc_score, adjust;
     bool have_best = false, force_primary = true, done = false;
+    if (g_warm.have) {   // successive-halving survivor: resume from its best so far
+        m->copy_state(cfg_c, &g_warm.state, &ws->best);
+        best_score = g_warm.score; have_best = true;
+    }
 
     EngineStats st;
     memset(&st, 0, sizeof st);
@@ -543,7 +727,13 @@ static void gen_restart_range(const CipherModel *m, SolverCtx *ctx,
     for (int rs = rs_begin; rs < rs_end && !done; rs++) {
         st.n_restarts = rs;
 
-        if (have_best && frand() < cfg->backtracking_probability) {
+        if (have_best && cfg->kick_max > 0 && frand() < cfg->kick_prob) {
+            engine_kick(m, ctx, cfg_c, &ws->best, &ws->cur);
+            adjust = 0.0;
+            m->decrypt(ctx, cfg_c, &ws->cur, ws->decrypted, &adjust);
+            cur_score = engine_score(ctx, ws->decrypted, adjust);
+            st.n_kicks++;
+        } else if (have_best && frand() < cfg->backtracking_probability) {
             m->copy_state(cfg_c, &ws->best, &ws->cur);
             cur_score = best_score;
             st.n_backtracks++;
@@ -612,6 +802,318 @@ static void *gen_thread_main(void *p) {
     return NULL;
 }
 
+// =====================================================================
+//  Parallel tempering / replica exchange (-method pt | tempering)
+// =====================================================================
+//
+// A fourth cipher-agnostic method, driven by nothing but the model hooks (seed /
+// perturb / copy_state / decrypt). R replicas each run a FIXED-temperature Metropolis
+// walk; the temperatures form a geometric ladder from the anneal schedule's init_temp
+// (hottest: explores) down to min_temp (coldest: exploits), or the -autotemp
+// calibration of them. Every pt_exchange moves the replicas pause and neighbouring
+// temperatures attempt a swap, accepted with probability
+//     min(1, exp((s_hot - s_cold) * (1/T_cold - 1/T_hot)))
+// so a good state found by a hot replica migrates down to the cold end, while a cold
+// replica stuck in a local optimum can climb back up and escape. Unlike one geometric
+// cooling schedule, which commits early and can only escape by restarting, the hot
+// end keeps exploring for the whole run. Swaps exchange temperature LABELS (slot
+// indices), never the ~40 KB states. Swap pairs alternate even/odd per exchange.
+//
+// Budget: n_hill_climbs moves PER REPLICA, n_restarts independent PT runs (each re-
+// seeds every replica). A run therefore costs R x one anneal restart's moves --
+// compare methods at matched total moves.
+//
+// Threads: -nthreads splits the REPLICAS (not the restarts) across a persistent
+// worker pool that meets at a barrier at each exchange; replica r always runs on
+// worker r % T. Each replica owns its RNG stream (seeded per replica from the main
+// RNG), and only the main thread draws for the swaps and the per-restart seeds, so a
+// PT run is BIT-IDENTICAL AT ANY -nthreads -- stronger than the restart-split
+// drivers, which are deterministic only per (seed, N).
+//
+// Incremental-hook models (homophonic, aristocrat, ...) run here through their plain
+// decrypt() hook (always present); their decrypt may touch ctx->model_scratch, so
+// they get one cloned scratch per worker via scratch_clone, or a single worker when
+// the model has no clone hook.
+
+#define MAX_PT_REPLICAS 64
+
+typedef struct {
+    SolverState cur, loc, best;
+    int dec[MAX_CIPHER_LENGTH];        // scratch decrypt of the candidate
+    int best_dec[MAX_CIPHER_LENGTH];
+    double score, best_score;
+    uint32_t rng;                      // this replica's private RNG stream
+    bool fp;                           // perturb's force_primary carry
+    bool need_seed;                    // (re)seed at the start of the next block
+    bool best_new;                     // best improved since the main thread last merged it
+    long iters;
+} PtReplica;
+
+// A reusable counting barrier (macOS has no pthread_barrier_t).
+typedef struct {
+    pthread_mutex_t mtx; pthread_cond_t cv;
+    int n, count, gen;
+} EngBarrier;
+
+static void eng_barrier_init(EngBarrier *b, int n) {
+    pthread_mutex_init(&b->mtx, NULL); pthread_cond_init(&b->cv, NULL);
+    b->n = n; b->count = 0; b->gen = 0;
+}
+static void eng_barrier_destroy(EngBarrier *b) {
+    pthread_mutex_destroy(&b->mtx); pthread_cond_destroy(&b->cv);
+}
+static void eng_barrier_wait(EngBarrier *b) {
+    pthread_mutex_lock(&b->mtx);
+    int g = b->gen;
+    if (++b->count == b->n) { b->count = 0; b->gen++; pthread_cond_broadcast(&b->cv); }
+    else while (g == b->gen) pthread_cond_wait(&b->cv, &b->mtx);
+    pthread_mutex_unlock(&b->mtx);
+}
+
+// Run one replica for `steps` Metropolis moves at temperature `temp` (seeding it
+// first if flagged), on its own RNG stream. Touches only the replica.
+static void pt_run_replica(const CipherModel *m, SolverCtx *ctx, const SolverConfig *cfg_c,
+                           PtReplica *r, double temp, int steps) {
+    uint32_t saved = rng_state;
+    rng_state = r->rng;
+    double adjust;
+
+    if (r->need_seed) {
+        m->seed(ctx, cfg_c, &r->cur);
+        adjust = 0.0;
+        m->decrypt(ctx, cfg_c, &r->cur, r->dec, &adjust);
+        r->score = engine_score(ctx, r->dec, adjust);
+        r->fp = true;
+        m->copy_state(cfg_c, &r->cur, &r->best);
+        vec_copy(r->dec, r->best_dec, ctx->cipher_len);
+        r->best_score = r->score;
+        r->best_new = true;
+        r->need_seed = false;
+    }
+
+    for (int it = 0; it < steps; it++) {
+        m->copy_state(cfg_c, &r->cur, &r->loc);
+        m->perturb(ctx, cfg_c, &r->loc, &r->fp);
+        adjust = 0.0;
+        m->decrypt(ctx, cfg_c, &r->loc, r->dec, &adjust);
+        double s = engine_score(ctx, r->dec, adjust);
+        if (s > r->score || frand() < exp((s - r->score) / temp)) {
+            m->copy_state(cfg_c, &r->loc, &r->cur);
+            r->score = s;
+            if (s > r->best_score) {
+                r->best_score = s;
+                m->copy_state(cfg_c, &r->cur, &r->best);
+                vec_copy(r->dec, r->best_dec, ctx->cipher_len);
+                r->best_new = true;
+            }
+        }
+    }
+    r->iters += steps;
+
+    r->rng = rng_state;
+    rng_state = saved;
+}
+
+// Fill the temperature ladder (slot 0 = coldest). Fixed: geometric t_lo..t_hi. Annealed:
+// the hottest rung sits on the anneal schedule at run fraction `frac` (t_hi -> t_lo),
+// each colder rung a factor `spread` below its neighbour.
+static void pt_set_ladder(double *temps, int R, bool fixed, double t_hi, double t_lo,
+                          double spread, double frac) {
+    if (fixed) {
+        for (int k = 0; k < R; k++)
+            temps[k] = t_lo * pow(t_hi / t_lo, (double)k / (double)(R - 1));
+    } else {
+        double top = t_hi * pow(t_lo / t_hi, frac);
+        for (int k = 0; k < R; k++)
+            temps[k] = top * pow(spread, (double)(k - (R - 1)));
+    }
+}
+
+typedef struct {
+    const CipherModel *m; const SolverConfig *cfg_c;
+    PtReplica *reps; int R;
+    const double *temps; const int *slot_of;   // temperature of replica r = temps[slot_of[r]]
+    int T;                                     // worker count
+    int steps;                                 // moves in the current block
+    bool quit;
+    EngBarrier start, end;
+} PtShared;
+
+typedef struct { PtShared *sh; int tid; SolverCtx ctx; } PtWorker;
+
+static void pt_run_block(PtShared *sh, SolverCtx *ctx, int tid) {
+    for (int r = tid; r < sh->R; r += sh->T)
+        pt_run_replica(sh->m, ctx, sh->cfg_c, &sh->reps[r], sh->temps[sh->slot_of[r]], sh->steps);
+}
+
+static void *pt_worker_main(void *p) {
+    PtWorker *w = (PtWorker *)p;
+    for (;;) {
+        eng_barrier_wait(&w->sh->start);
+        if (w->sh->quit) break;
+        pt_run_block(w->sh, &w->ctx, w->tid);
+        eng_barrier_wait(&w->sh->end);
+    }
+    return NULL;
+}
+
+static double run_one_config_pt(const CipherModel *m, SolverCtx *ctx,
+                                const SolverConfig *cfg_c,
+                                SolverState *out_best, int *out_decrypted) {
+    ColossusConfig *cfg = ctx->cfg;
+
+    int R = cfg->pt_replicas;
+    if (R < 2) R = 2;
+    if (R > MAX_PT_REPLICAS) R = MAX_PT_REPLICAS;
+    int X = cfg->pt_exchange > 0 ? cfg->pt_exchange : 100;
+
+    // Ladder: slot 0 = coldest ... slot R-1 = hottest.
+    //   fixed:  geometric t_lo .. t_hi, constant for the whole run (classic PT).
+    //   anneal: the hottest rung follows the anneal schedule t_hi -> t_lo over the
+    //           n_hill_climbs moves, each colder rung a constant factor pt_spread below
+    //           its neighbour; the whole ladder is re-cooled before every block.
+    double t_hi, t_lo;
+    engine_temps(m, ctx, cfg_c, SHAPE_ANNEAL, &t_hi, &t_lo);
+    if (!(t_lo > 0.0) || t_lo >= t_hi) t_lo = 0.01 * t_hi;
+    double spread = cfg->pt_spread > 1.0 ? cfg->pt_spread : 1.5;
+    double temps[MAX_PT_REPLICAS];
+    pt_set_ladder(temps, R, cfg->pt_fixed, t_hi, t_lo, spread, 0.0);
+
+    PtReplica *reps = malloc((size_t)R * sizeof *reps);
+    if (!reps) { fprintf(stderr, "pt: out of memory\n"); return 0.0; }
+    int slot_of[MAX_PT_REPLICAS], rep_at[MAX_PT_REPLICAS];
+    long sw_try[MAX_PT_REPLICAS] = {0}, sw_acc[MAX_PT_REPLICAS] = {0};
+
+    // Workers: incremental-hook models need a cloned scratch per worker (or one worker).
+    bool incremental = m->score_neighbor && m->commit_neighbor && m->sync_caches;
+    int T = cfg->n_threads < 1 ? 1 : cfg->n_threads;
+    if (T > R) T = R;
+    if (incremental && (!m->scratch_clone || !m->scratch_free)) T = 1;
+
+    PtShared sh = { .m = m, .cfg_c = cfg_c, .reps = reps, .R = R,
+                    .temps = temps, .slot_of = slot_of, .T = T, .steps = 0, .quit = false };
+    PtWorker *workers = NULL;
+    pthread_t *tids = NULL;
+    if (T > 1) {
+        workers = calloc((size_t)T, sizeof *workers);
+        tids = malloc((size_t)T * sizeof *tids);
+        bool ok = workers && tids;
+        for (int t = 1; ok && t < T; t++) {
+            workers[t].sh = &sh; workers[t].tid = t; workers[t].ctx = *ctx;
+            if (incremental) {
+                workers[t].ctx.model_scratch = m->scratch_clone(ctx);
+                if (!workers[t].ctx.model_scratch) ok = false;
+            }
+        }
+        if (!ok) {   // allocation / clone failed: fall back to the calling thread alone
+            if (workers && incremental)
+                for (int t = 1; t < T; t++)
+                    if (workers[t].ctx.model_scratch) m->scratch_free(workers[t].ctx.model_scratch);
+            free(workers); free(tids); workers = NULL; tids = NULL;
+            T = 1; sh.T = 1;
+        } else {
+            eng_barrier_init(&sh.start, T);
+            eng_barrier_init(&sh.end, T);
+            for (int t = 1; t < T; t++) pthread_create(&tids[t], NULL, pt_worker_main, &workers[t]);
+        }
+    }
+
+    static EngineGlobalBest gb;
+    engine_gb_init(m, cfg_c, ctx, &gb);
+    EngineStats st;
+    memset(&st, 0, sizeof st);
+    st.start_time = wall_time_sec();
+
+    if (cfg->verbose) {
+        printf("pt [period %d]: %d replicas, exchange every %d, %d worker(s), %s ladder%s",
+               cfg_c->period, R, X, T, cfg->pt_fixed ? "fixed" : "annealed",
+               cfg->pt_fixed ? "" : " (start)");
+        for (int k = 0; k < R; k++) printf(" %.4g", temps[k]);
+        printf("\n");
+    }
+
+    for (int rs = 0; rs < cfg->n_restarts; rs++) {
+        st.n_restarts = rs;
+        uint32_t base = fast_rand();
+        for (int r = 0; r < R; r++) {
+            reps[r].rng = rng_seed_thread(base, r);
+            reps[r].need_seed = true;
+            reps[r].iters = 0;
+            slot_of[r] = r; rep_at[r] = r;   // replica r starts at slot r
+        }
+
+        int done_moves = 0, parity = 0;
+        while (done_moves < cfg->n_hill_climbs || reps[0].need_seed) {
+            int steps = cfg->n_hill_climbs - done_moves;
+            if (steps > X) steps = X;
+            if (steps < 0) steps = 0;
+            sh.steps = steps;
+            if (!cfg->pt_fixed)
+                pt_set_ladder(temps, R, false, t_hi, t_lo, spread,
+                              cfg->n_hill_climbs > 1 ?
+                              (double)done_moves / (double)(cfg->n_hill_climbs - 1) : 0.0);
+
+            if (T > 1) {
+                eng_barrier_wait(&sh.start);
+                pt_run_block(&sh, ctx, 0);
+                eng_barrier_wait(&sh.end);
+            } else {
+                pt_run_block(&sh, ctx, 0);
+            }
+            done_moves += steps;
+            st.n_iterations += steps * R;
+
+            // Merge replica bests into the global best (main thread only, so no mutex).
+            for (int r = 0; r < R; r++)
+                if (reps[r].best_new) {
+                    reps[r].best_new = false;
+                    engine_publish_best(m, ctx, cfg_c, &reps[r].best, reps[r].best_score,
+                                        reps[r].best_dec, &st, &gb, NULL, cfg->verbose, true);
+                }
+
+            // Neighbour-temperature swaps (main-thread RNG; even/odd pairs alternate).
+            for (int k = parity; k + 1 < R; k += 2) {
+                PtReplica *cold = &reps[rep_at[k]], *hot = &reps[rep_at[k + 1]];
+                double d = (hot->score - cold->score) * (1.0 / temps[k] - 1.0 / temps[k + 1]);
+                sw_try[k]++;
+                if (d >= 0.0 || frand() < exp(d)) {
+                    int a = rep_at[k], b = rep_at[k + 1];
+                    rep_at[k] = b; rep_at[k + 1] = a;
+                    slot_of[a] = k + 1; slot_of[b] = k;
+                    sw_acc[k]++;
+                    st.n_slips++;
+                }
+            }
+            parity ^= 1;
+            if (steps == 0) break;
+        }
+    }
+
+    if (T > 1) {
+        sh.quit = true;
+        eng_barrier_wait(&sh.start);
+        for (int t = 1; t < T; t++) pthread_join(tids[t], NULL);
+        eng_barrier_destroy(&sh.start); eng_barrier_destroy(&sh.end);
+        if (incremental)
+            for (int t = 1; t < T; t++) m->scratch_free(workers[t].ctx.model_scratch);
+        free(workers); free(tids);
+    }
+
+    if (cfg->verbose) {
+        printf("pt [period %d]: swap acceptance (cold->hot pairs):", cfg_c->period);
+        for (int k = 0; k + 1 < R; k++)
+            printf(" %.2f", sw_try[k] ? (double)sw_acc[k] / (double)sw_try[k] : 0.0);
+        printf("\n");
+    }
+    free(reps);
+
+    if (!gb.have) return 0.0;
+    m->copy_state(cfg_c, &gb.state, out_best);
+    double adjust = 0.0;
+    m->decrypt(ctx, cfg_c, &gb.state, out_decrypted, &adjust);
+    return gb.score;
+}
+
 static double run_one_config(const CipherModel *m, SolverCtx *ctx,
                              const SolverConfig *cfg_c,
                              SolverState *out_best, int *out_decrypted) {
@@ -619,6 +1121,10 @@ static double run_one_config(const CipherModel *m, SolverCtx *ctx,
     // Particle swarm (-method pso) is a fully separate, cipher-agnostic driver.
     if (ctx->cfg->method == METHOD_PSO)
         return run_one_config_pso(m, ctx, cfg_c, out_best, out_decrypted);
+
+    // Parallel tempering (-method pt) is likewise its own cipher-agnostic driver.
+    if (ctx->cfg->method == METHOD_PT)
+        return run_one_config_pt(m, ctx, cfg_c, out_best, out_decrypted);
 
     // Models exposing the incremental hooks take the fast path; all others fall
     // through to the unchanged generic climber below.
@@ -638,18 +1144,11 @@ static double run_one_config(const CipherModel *m, SolverCtx *ctx,
     // start temperature and cooling come from cfg (-inittemp / -coolingrate); when
     // no cooling rate is given it is derived to cool init_temp -> min_temp over the
     // hill-climb. Defaults reproduce the previously hardcoded 0.10 -> 0.001 schedule.
-    double temp_start = cfg->init_temp;
-    double cooling;
-    if (cfg->cooling_rate > 0.0) {
-        cooling = cfg->cooling_rate;
-    } else {
-        cooling = 1.0;
-        if (cfg->n_hill_climbs > 1)
-            cooling = pow(cfg->min_temp / temp_start, 1.0 / (double)(cfg->n_hill_climbs - 1));
-    }
+    double temp_start, cooling;
+    engine_schedule(m, ctx, cfg_c, shape, &temp_start, &cooling);
 
     static EngineGlobalBest gb;
-    gb.have = false; gb.score = 0.0;
+    engine_gb_init(m, cfg_c, ctx, &gb);
 
     int T = engine_plan_threads(cfg->n_threads, cfg->n_restarts, deterministic);
     if (T <= 1) {
@@ -686,6 +1185,44 @@ static double run_one_config(const CipherModel *m, SolverCtx *ctx,
     return gb.score;
 }
 
+// =====================================================================
+//  Successive halving across configs (-halving)
+// =====================================================================
+//
+// The flat sweep below gives every climbed config the same -nrestarts budget, so a
+// solve over many configs (periods x keyword lengths, (P, H) grids, column counts,
+// tokenizations, period pairs) spends almost all of its time on configs that are
+// obviously wrong after a few restarts. -halving instead runs RUNGS: rung 0 gives
+// every climbed config a small restart budget; each later rung keeps the top 1/eta
+// (-halvingeta, default 3) by best score so far and continues them -- warm-started
+// from their best state (g_warm), so no work is thrown away -- until one config is
+// left. The rungs share the flat sweep's total budget (n_climbed x n_restarts
+// restarts) equally -- never exceeding it -- so the survivors receive far more
+// restarts each than the flat sweep would give them, at the same total cost.
+//
+// SWEEP cells (key_len == 0) are exact one-shot evaluations: they are scored as
+// before and take no part in halving. Halving is skipped (flat sweep) when fewer
+// than 2*eta configs climb. Best states are stored only for up to HALVING_STORE_CAP
+// configs (a SolverState is ~40 KB); a survivor that lost its slot keeps its score
+// and restarts cold. Ranking is by n-gram score: types whose score is gamed ACROSS
+// configs (e.g. Monome-Dinome picks by dictionary coverage) are not helped by it.
+
+#define HALVING_STORE_CAP 256
+
+typedef struct {
+    int    cfg_idx;      // index into configs[]
+    double score;        // best score so far
+    bool   ran;          // has been evaluated at least once
+    int    slot;         // store slot holding its best state, or -1
+} HalvingEntry;
+
+static int cmp_halving_desc(const void *a, const void *b) {
+    const HalvingEntry *x = (const HalvingEntry *)a, *y = (const HalvingEntry *)b;
+    if (x->ran != y->ran) return x->ran ? -1 : 1;
+    if (x->score != y->score) return x->score > y->score ? -1 : 1;
+    return x->cfg_idx - y->cfg_idx;   // stable, deterministic tie-break
+}
+
 double run_solver(const CipherModel *m, SolverCtx *ctx) {
 
     static SolverConfig configs[MAX_SOLVER_CONFIGS];
@@ -695,6 +1232,7 @@ double run_solver(const CipherModel *m, SolverCtx *ctx) {
     // Optimal-cycleword histogram scratch, owned by the engine (single-threaded).
     static int hist_by_col[MAX_CYCLEWORD_LEN * ALPHABET_SIZE];
     ctx->hist_by_col = hist_by_col;
+    ColossusConfig *cfg = ctx->cfg;
 
     int nconf = m->enumerate_configs(ctx, configs, MAX_SOLVER_CONFIGS);
     if (nconf <= 0) return 0.0;
@@ -703,13 +1241,23 @@ double run_solver(const CipherModel *m, SolverCtx *ctx) {
     bool have_best = false;
     SolverConfig best_cfg;
 
+    // Successive halving applies only when enough configs CLIMB.
+    int eta = cfg->halving_eta >= 2 ? cfg->halving_eta : 3;
+    int n_climb = 0;
+    if (cfg->halving)
+        for (int c = 0; c < nconf; c++)
+            if (!(m->key_len && m->key_len(ctx, &configs[c]) == 0)) n_climb++;
+    bool halving = cfg->halving && n_climb >= 2 * eta;
+
     for (int c = 0; c < nconf; c++) {
         SolverConfig *cc = &configs[c];
+        bool sweep_cell = m->key_len && m->key_len(ctx, cc) == 0;
+        if (halving && !sweep_cell) continue;   // climbed configs run in the rungs below
 
         if (m->needs_hist) engine_build_hist(ctx, cc->period);
 
         double sc;
-        if (m->key_len && m->key_len(ctx, cc) == 0) {
+        if (sweep_cell) {
             // SWEEP cell: the config carries no searched key, so a single
             // decrypt+score fully evaluates it. But colossus is a stochastic
             // hill climber WITH RESTARTS, and -nrestarts must never be inert
@@ -742,6 +1290,120 @@ double run_solver(const CipherModel *m, SolverCtx *ctx) {
             m->copy_state(cc, &cand_state, &best_state);
             vec_copy(cand_decrypted, best_decrypted, ctx->cipher_len);
         }
+    }
+
+    if (halving) {
+        HalvingEntry *ent = malloc((size_t)n_climb * sizeof *ent);
+        int cap = n_climb < HALVING_STORE_CAP ? n_climb : HALVING_STORE_CAP;
+        SolverState *store = malloc((size_t)cap * sizeof *store);
+        int *slot_owner = malloc((size_t)cap * sizeof *slot_owner);   // entry index or -1
+        if (!ent || !store || !slot_owner) {
+            fprintf(stderr, "halving: out of memory\n");
+            exit(1);
+        }
+        int ne = 0;
+        for (int c = 0; c < nconf; c++)
+            if (!(m->key_len && m->key_len(ctx, &configs[c]) == 0))
+                ent[ne++] = (HalvingEntry){ .cfg_idx = c, .score = 0.0, .ran = false, .slot = -1 };
+        for (int k = 0; k < cap; k++) slot_owner[k] = -1;
+
+        // Rung sizes: n_0 = n_climb, n_{k+1} = ceil(n_k / eta), down to 1.
+        int n_rungs = 0;
+        for (int n = n_climb; ; n = (n + eta - 1) / eta) { n_rungs++; if (n == 1) break; }
+        long total = (long)n_climb * (cfg->n_restarts > 0 ? cfg->n_restarts : 1);
+        int saved_restarts = cfg->n_restarts;
+
+        // Budget: each rung takes an equal share of what is LEFT (so a rung that had to
+        // round up to 1 restart per config is paid for by the later rungs), at least one
+        // restart per alive config; stop when the budget cannot cover the survivors. So
+        // halving never spends more restarts than the flat sweep (at -nrestarts 1 it IS
+        // the flat sweep: rung 0 consumes everything).
+        int alive = n_climb;
+        long used = 0;
+        for (int rung = 0; rung < n_rungs; rung++) {
+            long left = total - used;
+            if (left < alive) break;
+            int r = (int)((left / (n_rungs - rung)) / alive);
+            if (r < 1) r = 1;
+            cfg->n_restarts = r;
+            used += (long)r * alive;
+            if (cfg->verbose)
+                printf("\nhalving rung %d/%d: %d config(s) x %d restart(s)\n",
+                       rung + 1, n_rungs, alive, r);
+
+            // ent[0..alive-1] are this rung's configs (sorted best-first after rung 0).
+            for (int e = 0; e < alive; e++) {
+                HalvingEntry *he = &ent[e];
+                SolverConfig *cc = &configs[he->cfg_idx];
+                if (m->needs_hist) engine_build_hist(ctx, cc->period);
+
+                g_warm.have = false;
+                if (he->slot >= 0) {
+                    g_warm.have = true;
+                    g_warm.score = he->score;
+                    m->copy_state(cc, &store[he->slot], &g_warm.state);
+                    double adjust = 0.0;
+                    m->decrypt(ctx, cc, &g_warm.state, g_warm.decrypted, &adjust);
+                }
+                double sc = run_one_config(m, ctx, cc, &cand_state, cand_decrypted);
+                g_warm.have = false;
+
+                if (!he->ran || sc > he->score) {
+                    he->score = sc; he->ran = true;
+                    // Keep its best state: own slot, a free slot, or evict the worst-
+                    // scoring slot owner if this config now beats it.
+                    int slot = he->slot;
+                    if (slot < 0) {
+                        for (int k = 0; k < cap; k++) if (slot_owner[k] < 0) { slot = k; break; }
+                    }
+                    if (slot < 0) {
+                        int worst = -1;
+                        for (int k = 0; k < cap; k++)
+                            if (worst < 0 || ent[slot_owner[k]].score < ent[slot_owner[worst]].score)
+                                worst = k;
+                        if (ent[slot_owner[worst]].score < sc) {
+                            ent[slot_owner[worst]].slot = -1;
+                            slot = worst;
+                        }
+                    }
+                    if (slot >= 0) {
+                        he->slot = slot;
+                        slot_owner[slot] = e;
+                        m->copy_state(cc, &cand_state, &store[slot]);
+                    }
+                }
+                he->ran = true;
+
+                if (!have_best || sc > best_score) {
+                    best_score = sc; have_best = true;
+                    best_cfg = *cc;
+                    m->copy_state(cc, &cand_state, &best_state);
+                    vec_copy(cand_decrypted, best_decrypted, ctx->cipher_len);
+                }
+            }
+
+            // Rank this rung's configs best-first; the slot owners move with them.
+            qsort(ent, (size_t)alive, sizeof *ent, cmp_halving_desc);
+            for (int k = 0; k < cap; k++) slot_owner[k] = -1;
+            for (int e = 0; e < ne; e++) if (ent[e].slot >= 0) slot_owner[ent[e].slot] = e;
+
+            if (cfg->verbose) {
+                int show = alive < 5 ? alive : 5;
+                printf("halving rung %d leaders:", rung + 1);
+                for (int e = 0; e < show; e++) {
+                    SolverConfig *cc = &configs[ent[e].cfg_idx];
+                    printf("  [P=%d j=%d k=%d aux=%d,%d] %.4f", cc->period, cc->j, cc->k,
+                           cc->aux[0], cc->aux[1], ent[e].score);
+                }
+                printf("\n");
+            }
+            alive = (alive + eta - 1) / eta;
+        }
+
+        if (cfg->verbose)
+            printf("halving: %ld restarts (flat sweep: %ld), up to %d rungs\n", used, total, n_rungs);
+        cfg->n_restarts = saved_restarts;
+        free(ent); free(store); free(slot_owner);
     }
 
     if (!have_best) return 0.0;
@@ -1417,6 +2079,7 @@ bool apply_cipher_defaults(ColossusConfig *cfg, bool announce) {
     SearchShape shape = d->default_shape;
     if (cfg->method == METHOD_SHOTGUN) shape = SHAPE_SHOTGUN;
     else if (cfg->method == METHOD_ANNEAL) shape = SHAPE_ANNEAL;
+    else if (cfg->method == METHOD_PT) shape = SHAPE_ANNEAL;   // PT ladder = anneal temps
     else if (cfg->method == METHOD_PSO) shape = SHAPE_PSO;
 
     if (shape == SHAPE_PSO) {

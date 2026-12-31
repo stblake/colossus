@@ -340,6 +340,7 @@ static inline int progkey_base_decrypt(int c, int k, int base) {
 #define METHOD_SHOTGUN 1       // accept-worse with slip_probability
 #define METHOD_ANNEAL  2       // geometric-cooling Metropolis (simulated annealing)
 #define METHOD_PSO     3       // memetic particle swarm (discrete, cipher-agnostic)
+#define METHOD_PT      4       // parallel tempering / replica exchange (cipher-agnostic)
 
 #define FREQUENCY_WEIGHTED_SELECTION 1
 #define DICTIONARY 1
@@ -482,6 +483,40 @@ typedef struct {
     double init_temp;    // starting temperature (-inittemp), default 0.10
     double min_temp;     // floor temperature for the derived schedule (-mintemp), default 0.001
     double cooling_rate; // per-iteration multiplier (-coolingrate); <= 0 => derive, default 0
+    bool   init_temp_cli; // -inittemp given explicitly (wins over -autotemp)
+    bool   min_temp_cli;  // -mintemp given explicitly (wins over -autotemp)
+
+    // Automatic temperature calibration (-autotemp, SHAPE_ANNEAL only; default off =>
+    // bit-identical). Before a config's restarts the engine samples single-move score
+    // deltas from random states and sets init_temp so the median worsening move is
+    // accepted with probability auto_temp_accept; min_temp keeps the configured
+    // min_temp/init_temp ratio (see engine_schedule in engine.c).
+    bool   auto_temp;        // -autotemp
+    double auto_temp_accept; // -autotempaccept, default 0.5
+
+    // Iterated local search kicks (-kick K, default 0 = off => bit-identical). At a
+    // restart, with probability kick_prob the engine restarts from the worker's best
+    // state after 1..kick_max random perturb() moves (a "kick"), instead of the usual
+    // backtrack-to-best / fresh-seed choice. Applies to the generic + incremental paths.
+    int    kick_max;         // -kick, default 0
+    double kick_prob;        // -kickprob, default 0.5
+
+    // Parallel tempering (-method pt|tempering). pt_replicas copies run fixed-
+    // temperature Metropolis walks on a geometric ladder init_temp -> min_temp (or the
+    // -autotemp calibration), attempting neighbour-temperature swaps every pt_exchange
+    // moves. n_hill_climbs = moves PER REPLICA, n_restarts = independent PT runs, so a
+    // PT run costs pt_replicas x the moves of one anneal restart.
+    int    pt_replicas;      // -ptreplicas, default 8
+    int    pt_exchange;      // -ptexchange, default 100
+    bool   pt_fixed;         // -ptladder fixed: classic constant ladder (default: annealed)
+    double pt_spread;        // -ptspread: annealed-ladder temperature ratio per rung, default 1.5
+
+    // Successive halving over configs (-halving, run_solver; default off => bit-
+    // identical). Rung 0 runs every climbed config briefly; each rung keeps the top
+    // 1/halving_eta by score and continues them warm from their best state, at an
+    // equal share per rung of the flat sweep's total restart budget.
+    bool   halving;          // -halving
+    int    halving_eta;      // -halvingeta, default 3
 
     // Particle swarm schedule (SHAPE_PSO only, via -method pso). The swarm runs
     // n_particles particles for n_hill_climbs iterations, relaunched n_restarts
@@ -747,6 +782,7 @@ typedef struct {
     int    n_restarts;
     int    n_backtracks;
     int    n_slips;
+    int    n_kicks;          // -kick restarts taken from a perturbed best state
     int    n_contradictions;
     // WALL-CLOCK start (monotonic seconds), NOT CPU clock(): a report divides
     // n_iterations by the elapsed time, and under -nthreads>1 clock() sums the CPU

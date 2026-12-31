@@ -379,6 +379,18 @@ void init_config(ColossusConfig *cfg) {
     cfg->init_temp = 0.10;     // matches the previously hardcoded annealing schedule
     cfg->min_temp = 0.001;
     cfg->cooling_rate = 0.0;   // 0 => derive the geometric schedule over n_hill_climbs
+    cfg->init_temp_cli = false;
+    cfg->min_temp_cli = false;
+    cfg->auto_temp = false;    // -autotemp: calibrate init/min temp from sampled move deltas
+    cfg->auto_temp_accept = 0.5;
+    cfg->kick_max = 0;         // -kick: ILS restarts from a perturbed best (0 = off)
+    cfg->kick_prob = 0.5;
+    cfg->pt_replicas = 8;      // parallel tempering (-method pt)
+    cfg->pt_exchange = 100;
+    cfg->pt_fixed = false;     // annealed ladder (replica-exchange annealing)
+    cfg->pt_spread = 1.5;
+    cfg->halving = false;      // -halving: successive halving across configs
+    cfg->halving_eta = 3;
 
     cfg->n_particles = 30;     // particle swarm (SHAPE_PSO, -method pso)
     cfg->inertia = 0.7;
@@ -798,16 +810,29 @@ static void print_help(const char *prog) {
 "  -weightword <f>         Dictionary word-coverage reward (transposition).   [0.0]\n"
 "\n"
 "SEARCH CONTROL\n"
-"  -method <m>             shotgun | anneal (sa) | pso.        [per-type default]\n"
+"  -method <m>             shotgun | anneal (sa) | pso | pt (tempering).\n"
+"                                                             [per-type default]\n"
 "  -nrestarts <n>          Random restarts (the robustness lever).             [1]\n"
 "  -nthreads <n>           Worker threads; splits -nrestarts across them.      [1]\n"
 "  -nhillclimbs <n>        Iterations per restart.                          [1000]\n"
 "  -inittemp <f>           Annealing start temperature (-initialtemp).      [0.10]\n"
 "  -mintemp <f>            Annealing floor temperature.                    [0.001]\n"
 "  -coolingrate <f>        Geometric cooling rate; 0 => derive from budget.   [0.0]\n"
+"  -autotemp               Calibrate -inittemp from sampled move deltas; -mintemp\n"
+"                          keeps the min/init ratio (anneal shape; explicit\n"
+"                          -inittemp/-mintemp win).                          [off]\n"
+"  -autotempaccept <p>     -autotemp: start acceptance of a median worse move. [0.5]\n"
 "  -backtrackprob <f>      Backtrack-to-best probability.                    [0.15]\n"
+"  -kick <k>               ILS: some restarts start from the best state after\n"
+"                          1..k random moves (generic/incremental paths).      [0]\n"
+"  -kickprob <p>           -kick: chance a restart is a kick (tried before\n"
+"                          backtracking).                                    [0.5]\n"
 "  -slipprob <f>           Accept-worse (slip) probability (shotgun).       [0.001]\n"
 "  -keywordpermprob <f>    Per-iteration keyword perturbation probability.  [0.95]\n"
+"  -halving                Successive halving over configs: brief rung for all,\n"
+"                          keep the top 1/eta, continue them warm (same total\n"
+"                          restart budget as the flat sweep).                [off]\n"
+"  -halvingeta <n>         -halving: keep 1/eta per rung.                      [3]\n"
 "  -optimalcycle           Derive each column key deterministically (default).  [on]\n"
 "  -stochasticcycle        Perturb the cycleword randomly instead.           [off]\n"
 "\n"
@@ -817,6 +842,16 @@ static void print_help(const char *prog) {
 "  -cognitive <f>          Cognitive (pbest) pull (-cog).                    [1.5]\n"
 "  -social <f>             Social (gbest) pull (-soc).                       [1.5]\n"
 "  -refine <n>             Greedy local-refinement steps per particle (-psorefine). [50]\n"
+"\n"
+"PARALLEL TEMPERING (-method pt; uses the anneal schedule's temperatures)\n"
+"  -ptreplicas <n>         Replicas on a geometric inittemp->mintemp ladder;\n"
+"                          a run costs n x one anneal restart's moves.        [8]\n"
+"  -ptexchange <n>         Moves between neighbour-temperature swap attempts. [100]\n"
+"  -ptladder <l>           anneal: the ladder cools along the anneal schedule\n"
+"                          (hottest rung = the anneal temperature, each colder\n"
+"                          rung /ptspread); fixed: constant geometric ladder\n"
+"                          inittemp..mintemp (classic PT).                [anneal]\n"
+"  -ptspread <f>           Annealed ladder: temperature ratio per rung.      [1.5]\n"
 "\n"
 "PERIODIC / KEYWORD\n"
 "  -period <n>             Pin the fractionation/pairing period (else estimate/sweep).\n"
@@ -991,6 +1026,9 @@ int main(int argc, char **argv) {
             else if (strcasecmp(m, "pso") == 0 || strcasecmp(m, "particle") == 0 ||
                      strcasecmp(m, "particleswarm") == 0 || strcasecmp(m, "swarm") == 0)
                 cfg.method = METHOD_PSO;
+            else if (strcasecmp(m, "pt") == 0 || strcasecmp(m, "tempering") == 0 ||
+                     strcasecmp(m, "paralleltempering") == 0 || strcasecmp(m, "replica") == 0)
+                cfg.method = METHOD_PT;
         }
     }
     apply_cipher_defaults(&cfg, true);
@@ -1403,12 +1441,38 @@ int main(int argc, char **argv) {
             } else if (strcasecmp(m, "pso") == 0 || strcasecmp(m, "particle") == 0 ||
                        strcasecmp(m, "particleswarm") == 0 || strcasecmp(m, "swarm") == 0) {
                 cfg.method = METHOD_PSO;
+            } else if (strcasecmp(m, "pt") == 0 || strcasecmp(m, "tempering") == 0 ||
+                       strcasecmp(m, "paralleltempering") == 0 || strcasecmp(m, "replica") == 0) {
+                cfg.method = METHOD_PT;
             } else {
-                printf("Unknown -method '%s' (expected shotgun | sa | anneal | simanneal | simulatedannealing | pso).\n", m);
+                printf("Unknown -method '%s' (expected shotgun | sa | anneal | simanneal | simulatedannealing | pso | pt | tempering).\n", m);
                 return 1;
             }
             printf("-method %s\n", cfg.method == METHOD_SHOTGUN ? "shotgun" :
-                                   cfg.method == METHOD_PSO ? "particle-swarm" : "simulated-annealing");
+                                   cfg.method == METHOD_PSO ? "particle-swarm" :
+                                   cfg.method == METHOD_PT ? "parallel-tempering" : "simulated-annealing");
+        } else if (strcmp(argv[i], "-ptreplicas") == 0) {
+            cfg.pt_replicas = atoi(argv[++i]);
+            printf("-ptreplicas %d\n", cfg.pt_replicas);
+        } else if (strcmp(argv[i], "-halving") == 0) {
+            cfg.halving = true;
+            printf("-halving\n");
+        } else if (strcmp(argv[i], "-halvingeta") == 0) {
+            cfg.halving = true;
+            cfg.halving_eta = atoi(argv[++i]);
+            printf("-halvingeta %d\n", cfg.halving_eta);
+        } else if (strcmp(argv[i], "-ptladder") == 0) {
+            char *lv = argv[++i];
+            if (strcasecmp(lv, "fixed") == 0) cfg.pt_fixed = true;
+            else if (strcasecmp(lv, "anneal") == 0 || strcasecmp(lv, "annealed") == 0) cfg.pt_fixed = false;
+            else { printf("Unknown -ptladder '%s' (expected anneal | fixed).\n", lv); return 1; }
+            printf("-ptladder %s\n", cfg.pt_fixed ? "fixed" : "anneal");
+        } else if (strcmp(argv[i], "-ptspread") == 0) {
+            cfg.pt_spread = atof(argv[++i]);
+            printf("-ptspread %.4f\n", cfg.pt_spread);
+        } else if (strcmp(argv[i], "-ptexchange") == 0) {
+            cfg.pt_exchange = atoi(argv[++i]);
+            printf("-ptexchange %d\n", cfg.pt_exchange);
         } else if (strcmp(argv[i], "-nparticles") == 0 || strcmp(argv[i], "-npart") == 0) {
             cfg.n_particles = atoi(argv[++i]);
             printf("-nparticles %d\n", cfg.n_particles);
@@ -1427,10 +1491,26 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-inittemp") == 0 || strcmp(argv[i], "-initialtemp") == 0 ||
                    strcmp(argv[i], "-inittemperature") == 0 || strcmp(argv[i], "-initialtemperature") == 0) {
             cfg.init_temp = atof(argv[++i]);
+            cfg.init_temp_cli = true;
             printf("-inittemp %.6f\n", cfg.init_temp);
         } else if (strcmp(argv[i], "-mintemp") == 0 || strcmp(argv[i], "-mintemperature") == 0) {
             cfg.min_temp = atof(argv[++i]);
+            cfg.min_temp_cli = true;
             printf("-mintemp %.6f\n", cfg.min_temp);
+        } else if (strcmp(argv[i], "-kick") == 0) {
+            cfg.kick_max = atoi(argv[++i]);
+            printf("-kick %d\n", cfg.kick_max);
+        } else if (strcmp(argv[i], "-kickprob") == 0) {
+            cfg.kick_prob = atof(argv[++i]);
+            printf("-kickprob %.4f\n", cfg.kick_prob);
+        } else if (strcmp(argv[i], "-autotemp") == 0) {
+            cfg.auto_temp = true;
+            printf("-autotemp\n");
+        } else if (strcmp(argv[i], "-autotempaccept") == 0) {
+            cfg.auto_temp = true;
+            cfg.auto_temp_accept = atof(argv[++i]);
+            printf("-autotempaccept %.6f\n", cfg.auto_temp_accept);
+
         } else if (strcmp(argv[i], "-coolingrate") == 0 || strcmp(argv[i], "-cooling") == 0) {
             cfg.cooling_rate = atof(argv[++i]);
             printf("-coolingrate %.6f\n", cfg.cooling_rate);

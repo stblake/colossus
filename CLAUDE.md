@@ -586,6 +586,22 @@ Substitution:
   letter-by-letter (matches print as-is, mismatches as `.`) plus a `NN.NN% correct`
   line. Purely a reporting aid (never touches scoring). Default off ⇒ bit-identical.
 - `-method shotgun|anneal|pso`: override the model's default search shape (below).
+- `-autotemp` (anneal shape): calibrate `init_temp` per config from sampled one-move
+  score deltas (median worsening move accepted with p = `-autotempaccept`, 0.5); the floor
+  keeps the configured min/init ratio. Matches the hand-tuned registry temps (20-seed
+  bench) with no tuning. Calibrating the floor from near-optimum deltas FAILED (8-100x too
+  warm, never froze). `-kick K` (`-kickprob`, 0.5): ILS restarts from the worker's best
+  after 1..K random `perturb()` moves (generic + incremental paths). Both default off ⇒
+  bit-identical. See [[engine-optimisation-methods]].
+- `-halving` (`-halvingeta`, 3): successive halving across a solve's CLIMBED configs in
+  `run_solver` — rung 0 runs every config briefly, each rung keeps the top 1/eta by score and
+  continues them WARM from their best state (`g_warm` → the drivers' global best + restart-range
+  best, so backtracking/kicks resume from it). Rungs share the flat sweep's total restart budget
+  and never exceed it (at `-nrestarts 1` it degenerates to the flat sweep). SWEEP cells untouched;
+  skipped below 2·eta configs; states stored for ≤256 configs. Matched-budget bench: transcol
+  14→19/20, Myszkowski 13→17, blind-keyword-length Quagmire IV 11→14, no losses. Engages on
+  column-count sweeps, Interrupted Key, Gromark, posoffset, rktrans, Straddling, k4like, blind
+  polyalpha keyword-length / autokey-period grids. Default off ⇒ bit-identical.
 - `-nthreads N` (default 1): parallelize the restart loop across N pthreads (splits
   `-nrestarts`, ~N× faster). N=1 is the original sequential path, **bit-identical**; N>1
   deterministic per (seed, N) modulo tie-break order. Forced to N=1 for:
@@ -819,12 +835,23 @@ registry — don't hardcode it here.)
 
 ## Optimisation methods (`-method`, cipher-agnostic)
 
-All three run over the *same* `run_solver`/`run_one_config` skeleton via the model hooks —
+All four run over the *same* `run_solver`/`run_one_config` skeleton via the model hooks —
 none know the cipher representation:
 - **Shotgun** (`SHAPE_SHOTGUN`): greedy uphill + flat `slip_probability` accept-worse;
   escape via restarts + backtracking.
 - **Anneal** (`SHAPE_ANNEAL`): greedy uphill + Metropolis `exp(Δ/temp)` on a geometric
   `inittemp → mintemp` schedule. Each model declares its default shape.
+- **Parallel tempering** (`-method pt|tempering`, `run_one_config_pt`): R replicas
+  (`-ptreplicas`, 8) run Metropolis walks; neighbour temperatures swap every `-ptexchange`
+  (100) moves. Default `-ptladder anneal`: the ladder COOLS along the anneal schedule
+  (hottest rung = the anneal temperature, each colder rung ÷`-ptspread` 1.5); `fixed` = a
+  classic constant inittemp..mintemp ladder. `-nhillclimbs` is moves PER REPLICA (a run costs
+  R× an anneal restart). Replicas own their RNG streams and only the main thread draws for
+  swaps, so PT is **bit-identical at any `-nthreads`** (asserted in
+  `tests/test_engine_methods.c`). FINDING: at matched compute neither ladder beats the tuned
+  anneal across the board — fixed wins slightly on Playfair/Two-Square but collapses on Twin
+  Trifid (0/12 vs 12/12; with few rungs it barely swaps, so it is R fixed-temperature walks);
+  the annealed ladder never collapses but only ties. See [[engine-optimisation-methods]].
 - **PSO** (`SHAPE_PSO`, only via `-method pso`): memetic discrete swap-sequence swarm in
   `run_one_config_pso`. A particle's position *is* a `SolverState`; "pull toward
   pbest/gbest" applies the model's own `perturb()` and keeps moves that reduce a generic
